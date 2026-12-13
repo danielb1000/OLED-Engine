@@ -237,7 +237,12 @@ ResetCareTab(ui) {
         SetCtl(tb.sld, 60)
         tb.pct.Text := "60%"
         tb.ddl.Value := 1
-        SetControlsEnabled([tb.sty, tb.lbl, tb.sld, tb.pct, tb.lblM, tb.ddl], false)
+        SetCtl(tb.hover, 1)
+        SetCtl(tb.sldDly, TaskbarDimming.HOVER_RELEASE_MS)
+        tb.txtDly.Text := TaskbarDimming.HOVER_RELEASE_MS " ms"
+        SetCtl(tb.sldFade, TaskbarDimming.FADE_IN_MS)
+        tb.txtFade.Text := TaskbarDimming.FADE_IN_MS " ms"
+        SetControlsEnabled([tb.sty, tb.lbl, tb.sld, tb.pct, tb.lblM, tb.ddl, tb.hover, tb.lblDly, tb.sldDly, tb.txtDly, tb.lblFade, tb.sldFade, tb.txtFade], false)
         TaskbarDimming.Preview()
     }
 }

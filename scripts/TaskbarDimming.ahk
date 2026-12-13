@@ -30,13 +30,17 @@ class TaskbarDimming {
     static Monitors := "all"         ; "all" or a list such as "1,3"
     static Style    := "transparent" ; "transparent" (see-through taskbar) or "darken" (black layer over the taskbar)
     static NoHoverUndim := false     ; true = the mouse over the taskbar does NOT make it fully visible (Start / flyout focus still does)
+    static HoverDelayMs := 350       ; ms the taskbar stays fully visible after the mouse leaves (0-5000)
+    static FadeInMs     := 450       ; ms to fade from visible -> dimmed (0-2000, 0 = instant)
 
     ; ---- tuning ---------------------------------------------------------------
     static TICK_MS         := 33     ; fade / hover poll
     static SYNC_MS         := 500    ; how often taskbar windows are re-enumerated
-    static HOVER_RELEASE_MS := 350   ; taskbar stays fully visible this long after the mouse leaves
+    static HOVER_RELEASE_MS := 350   ; default hover release delay (ms)
+    static MAX_HOVER_DELAY_MS := 5000
     static FADE_OUT_MS     := 120    ; see-through -> fully visible (mouse arrives)
-    static FADE_IN_MS      := 450    ; fully visible -> see-through (mouse left)
+    static FADE_IN_MS      := 450    ; default fade speed (ms)
+    static MAX_FADE_IN_MS  := 2000
     static HIDE_FADE_MS    := 350    ; Darken layer fading away when an auto-hidden taskbar slides off
     static FAST_TICK_MS    := 10     ; poll rate while an auto-hidden taskbar is sliding (Darken style follows it)
     static FAST_HOLD_MS    := 500    ; stay on the fast poll this long after the taskbar last moved
@@ -114,6 +118,10 @@ class TaskbarDimming {
             sty := StrLower(Trim(IniRead(IniPath, "TaskbarDim", "Style", "transparent")))
             this.Style := (sty = "darken") ? "darken" : "transparent"
             this.NoHoverUndim := (IniRead(IniPath, "TaskbarDim", "NoHoverUndim", "0") = "1")
+            d := IniRead(IniPath, "TaskbarDim", "HoverDelayMs", String(this.HOVER_RELEASE_MS))
+            this.HoverDelayMs := IsNumber(d) ? Max(0, Min(this.MAX_HOVER_DELAY_MS, Integer(d))) : this.HOVER_RELEASE_MS
+            f := IniRead(IniPath, "TaskbarDim", "FadeInMs", String(this.FADE_IN_MS))
+            this.FadeInMs := IsNumber(f) ? Max(0, Min(this.MAX_FADE_IN_MS, Integer(f))) : this.FADE_IN_MS
         }
     }
 
@@ -124,6 +132,8 @@ class TaskbarDimming {
         try IniWrite(this.Monitors,        IniPath, "TaskbarDim", "Monitors")
         try IniWrite(this.Style,           IniPath, "TaskbarDim", "Style")
         try IniWrite(this.NoHoverUndim ? 1 : 0, IniPath, "TaskbarDim", "NoHoverUndim")
+        try IniWrite(this.HoverDelayMs,    IniPath, "TaskbarDim", "HoverDelayMs")
+        try IniWrite(this.FadeInMs,        IniPath, "TaskbarDim", "FadeInMs")
     }
 
     ; Starts / stops the timer to match the current settings.
@@ -197,7 +207,13 @@ class TaskbarDimming {
         ui.ddl  := g.AddDDL("x" (lay.c2x + 76) " y" (y + 29) " w" (lay.colW - 76) " r8 Choose" sel, items)
         hoverX := lay.c2x + 182    ; right of "Auto-hide the taskbar", same row
         ui.hover := g.AddCheckbox("x" hoverX " y" y " w" (lay.c2x + lay.colW - hoverX) " Checked" (this.NoHoverUndim ? 0 : 1), "Undim on hover")
-        for c in [ui.chk, ui.sty, ui.auto, ui.lbl, ui.sld, ui.pct, ui.lblM, ui.ddl, ui.hover] {
+        ui.lblDly := g.AddText("x" lay.ix " y" (y + 64) " w72 +0x100", "Hover delay")
+        ui.sldDly := g.AddSlider("x" (lay.ix + 74) " y" (y + 62) " w" (lay.colW - 74 - 58) " NoTicks ToolTip +AltSubmit Page100 Range0-" this.MAX_HOVER_DELAY_MS, this.HoverDelayMs)
+        ui.txtDly := g.AddText("x" (lay.ix + lay.colW - 54) " y" (y + 64) " w54 +0x100", this.HoverDelayMs " ms")
+        ui.lblFade := g.AddText("x" lay.c2x " y" (y + 64) " w74 +0x100", "Fade speed")
+        ui.sldFade := g.AddSlider("x" (lay.c2x + 76) " y" (y + 62) " w" (lay.colW - 76 - 58) " NoTicks ToolTip +AltSubmit Page50 Range0-" this.MAX_FADE_IN_MS, this.FadeInMs)
+        ui.txtFade := g.AddText("x" (lay.c2x + lay.colW - 54) " y" (y + 64) " w54 +0x100", this.FadeInMs " ms")
+        for c in [ui.chk, ui.sty, ui.auto, ui.lbl, ui.sld, ui.pct, ui.lblM, ui.ddl, ui.hover, ui.lblDly, ui.sldDly, ui.txtDly, ui.lblFade, ui.sldFade, ui.txtFade] {
             StyleControlTheme(c, darkMode)
         }
         RegisterTip(ui.chk, "Dims the Windows taskbar (including the Windows logo). See 'Style' for how. It becomes fully visible while your mouse is over it and while a game or video is fullscreen. Also works with 'Auto-hide the taskbar': it brightens while you hover it after it slides in, and dims again when you leave.")
@@ -207,13 +223,32 @@ class TaskbarDimming {
 
         ; The two toggles are independent: both on = the auto-hidden taskbar appears at the dim level.
         RegisterTip(ui.hover, "On: the taskbar becomes fully visible while the mouse is over it, while you click its icons and while Start or a tray flyout is open. Off: it stays dimmed at the Dim level whatever you do with the mouse or the taskbar.")
-        ui.hover.OnEvent("Click", (*) => (MarkSettingsDirty(), this.Preview()))
-        sync := (*) => SetControlsEnabled([ui.sty, ui.lbl, ui.sld, ui.pct, ui.lblM, ui.ddl, ui.hover], !!ui.chk.Value)
+        RegisterTip(ui.lblDly, "How long (in milliseconds) the taskbar stays fully visible after your mouse leaves it or a taskbar flyout closes, before it starts dimming again.")
+        RegisterTip(ui.sldDly, "How long (in milliseconds) the taskbar stays fully visible after your mouse leaves it or a taskbar flyout closes, before it starts dimming again.")
+        RegisterTip(ui.lblFade, "How smoothly the taskbar fades into its dimmed state (in milliseconds). Set to 0 ms for an instant change.")
+        RegisterTip(ui.sldFade, "How smoothly the taskbar fades into its dimmed state (in milliseconds). Set to 0 ms for an instant change.")
+        sync := (*) => (
+            SetControlsEnabled([ui.sty, ui.lbl, ui.sld, ui.pct, ui.lblM, ui.ddl, ui.hover, ui.lblFade, ui.sldFade, ui.txtFade], !!ui.chk.Value),
+            SetControlsEnabled([ui.lblDly, ui.sldDly, ui.txtDly], !!ui.chk.Value && !!ui.hover.Value)
+        )
+        ui.hover.OnEvent("Click", (*) => (sync(), MarkSettingsDirty(), this.Preview()))
         ui.chk.OnEvent("Click", (*) => (sync(), MarkSettingsDirty(), this.Preview()))
         ui.auto.OnEvent("Click", (*) => (sync(), this.Preview()))
         ui.sld.OnEvent("Change", (*) => (
             ui.pct.Text := ui.sld.Value "%",
             DllCall("RedrawWindow", "Ptr", ui.sld.Hwnd, "Ptr", 0, "Ptr", 0, "UInt", 0x0101),
+            MarkSettingsDirty(),
+            this.Preview()
+        ))
+        ui.sldDly.OnEvent("Change", (*) => (
+            ui.txtDly.Text := ui.sldDly.Value " ms",
+            DllCall("RedrawWindow", "Ptr", ui.sldDly.Hwnd, "Ptr", 0, "Ptr", 0, "UInt", 0x0101),
+            MarkSettingsDirty(),
+            this.Preview()
+        ))
+        ui.sldFade.OnEvent("Change", (*) => (
+            ui.txtFade.Text := ui.sldFade.Value " ms",
+            DllCall("RedrawWindow", "Ptr", ui.sldFade.Hwnd, "Ptr", 0, "Ptr", 0, "UInt", 0x0101),
             MarkSettingsDirty(),
             this.Preview()
         ))
@@ -319,6 +354,8 @@ class TaskbarDimming {
         this.Enabled := !!ui.chk.Value
         this.NoHoverUndim := !ui.hover.Value
         this.Percent := Max(0, Min(100, Integer(ui.sld.Value)))
+        this.HoverDelayMs := Max(0, Min(this.MAX_HOVER_DELAY_MS, Integer(ui.sldDly.Value)))
+        this.FadeInMs := Max(0, Min(this.MAX_FADE_IN_MS, Integer(ui.sldFade.Value)))
         newStyle := (ui.sty.Value = 2) ? "darken" : "transparent"
         if (newStyle != this.Style) {
             this.Style := newStyle
@@ -444,10 +481,11 @@ class TaskbarDimming {
             if (this.AutoHideOn && now >= st.engagedUntil) {
                 slidAway := true
             }
-            if (!this.NoHoverUndim && (hovering || shellFocus)) {    ; "Undim on hover" off: neither the mouse nor a click / flyout on the taskbar brightens it
-                st.clearUntil := now + this.HOVER_RELEASE_MS
+            activeHover := (!this.NoHoverUndim && (hovering || shellFocus))    ; "Undim on hover" off: neither the mouse nor a click / flyout on the taskbar brightens it
+            if (activeHover) {
+                st.clearUntil := now + this.HoverDelayMs
             }
-            clear := (now < st.clearUntil)
+            clear := activeHover || (now < st.clearUntil)
             fullscreen := this.IsFullscreenOnMonitor(fg, fgCls, st)
 
             ; --- target dim amount and fade (st.cur = opacity currently taken away, 0 .. full) ---
@@ -460,10 +498,11 @@ class TaskbarDimming {
                 ; focus) and for a moment after, then back to the dim level. With auto-hide on, a slid-away bar keeps its fade
                 ; state instead of being restored, so it does not flip the window style every time it slides in and out.
                 target := clear ? 0 : full
+                fadeOutMs := (this.FadeInMs <= 0) ? 0 : Min(this.FADE_OUT_MS, this.FadeInMs)
                 if (st.cur > target) {
-                    st.cur := Max(target, st.cur - Max(1, Round(full * dt / this.FADE_OUT_MS)))
+                    st.cur := (fadeOutMs <= 0) ? target : Max(target, st.cur - Max(1, Round(full * dt / fadeOutMs)))
                 } else if (st.cur < target) {
-                    st.cur := Min(target, st.cur + Max(1, Round(full * dt / this.FADE_IN_MS)))
+                    st.cur := (this.FadeInMs <= 0) ? target : Min(target, st.cur + Max(1, Round(full * dt / this.FadeInMs)))
                 }
             }
 
@@ -688,9 +727,10 @@ class TaskbarDimming {
         st.ovTick := now
         shown := Max(0, st.ovAlpha)
         if (shown < target) {
-            alpha := Min(target, shown + Max(1, Round(255 * dt / this.FADE_IN_MS)))
+            alpha := (this.FadeInMs <= 0) ? target : Min(target, shown + Max(1, Round(255 * dt / this.FadeInMs)))
         } else if (shown > target) {
-            alpha := Max(target, shown - Max(1, Round(255 * dt / (slidAway ? this.HIDE_FADE_MS : this.FADE_OUT_MS))))
+            outMs := slidAway ? this.HIDE_FADE_MS : ((this.FadeInMs <= 0) ? 0 : Min(this.FADE_OUT_MS, this.FadeInMs))
+            alpha := (outMs <= 0) ? target : Max(target, shown - Max(1, Round(255 * dt / outMs)))
         } else {
             alpha := target
         }
