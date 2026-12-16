@@ -4,7 +4,7 @@
 ; Part of OLED Engine. Included by OLED_Engine.ahk (see its "FEATURE MODULES" block);
 ; do not run this file on its own. The code below was moved out of OLED_Engine.ahk unchanged.
 ;
-; Functions (15):
+; Functions (15, plus BuildHotkeysTab, the Hotkeys tab layout moved here from OpenSettingsGui() in OLED_Engine.ahk):
 ;   GetMonitorHotkeyVar, SetMonitorHotkeyVar, GetUtilityHotkeyVar, SetUtilityHotkeyVar,
 ;   FormatHotkeyForDisplay, UnregisterAllMonitorHotkeys, RegisterAllMonitorHotkeys,
 ;   MakeMonitorHotkeyCallback, HandleMonitorHotkeyAction, IsMonitorDimmedNow, MakeMonitorGroupCallback,
@@ -87,6 +87,31 @@ UnregisterAllMonitorHotkeys() {
     RegisteredHotkeysList := []
 }
 
+UnregisterAllUtilityHotkeys() {
+    global RegisteredUtilityHotkeys, RegisteredPeekHotkey, RegisteredPeekUpHotkey
+    if !IsSet(RegisteredUtilityHotkeys) {
+        RegisteredUtilityHotkeys := []
+    }
+    if !IsSet(RegisteredPeekHotkey) {
+        RegisteredPeekHotkey := ""
+    }
+    if !IsSet(RegisteredPeekUpHotkey) {
+        RegisteredPeekUpHotkey := ""
+    }
+    for item in RegisteredUtilityHotkeys {
+        try Hotkey(item.hk, item.fn, "Off")
+    }
+    RegisteredUtilityHotkeys := []
+    if (RegisteredPeekHotkey != "") {
+        try Hotkey(RegisteredPeekHotkey, "Off")
+        RegisteredPeekHotkey := ""
+    }
+    if (RegisteredPeekUpHotkey != "") {
+        try Hotkey(RegisteredPeekUpHotkey, "Off")
+        RegisteredPeekUpHotkey := ""
+    }
+}
+
 RegisterAllMonitorHotkeys() {
     global RegisteredHotkeysList, MAX_MONITORS
     UnregisterAllMonitorHotkeys()
@@ -99,7 +124,7 @@ RegisterAllMonitorHotkeys() {
     monCount := GetDetectedMonitorCount()
     Loop Min(MAX_MONITORS, monCount) {
         idx := A_Index
-        hkStr := Trim(GetMonitorHotkeyVar(idx))
+        hkStr := NormalizeUtilityHotkey(Trim(GetMonitorHotkeyVar(idx)))
         if (hkStr = "") {
             continue
         }
@@ -110,7 +135,7 @@ RegisterAllMonitorHotkeys() {
         }
         groups[id].idxs.Push(idx)
     }
-    allHk := Trim(GetUtilityHotkeyVar("ToggleAll"))
+    allHk := NormalizeUtilityHotkey(Trim(GetUtilityHotkeyVar("ToggleAll")))
     if (allHk != "") {
         id := StrLower(allHk)
         if !groups.Has(id) {
@@ -205,6 +230,13 @@ HandleMonitorGroupHotkeyAction(grp) {
 
 RegisteredUtilityHotkeys := []
 RegisteredPeekHotkey := ""
+RegisteredPeekUpHotkey := ""
+isPeekActive := false
+peekBypass := false
+peekSavedPrimary := 0
+peekSavedExtra := 0
+peekSavedExtraState := ""
+peekSavedPriState := ""
 
 NormalizeUtilityHotkey(hk) {
     ; The Hotkey control cannot record left/right keys. Force Ctrl+Alt combos to the LEFT keys so AltGr never triggers them.
@@ -256,86 +288,388 @@ RegisterUtilityHotkeys() {
 ; key press / mouse moves made during the peek do not count as activity.
 ; ------------------------------------------------------------------------------
 RegisterPeekHotkey() {
-    global RegisteredPeekHotkey, Util_Peek_Hotkey
+    global RegisteredPeekHotkey, RegisteredPeekUpHotkey, Util_Peek_Hotkey
     if (RegisteredPeekHotkey != "") {
         try Hotkey(RegisteredPeekHotkey, "Off")
         RegisteredPeekHotkey := ""
+    }
+    if (RegisteredPeekUpHotkey != "") {
+        try Hotkey(RegisteredPeekUpHotkey, "Off")
+        RegisteredPeekUpHotkey := ""
     }
     hk := NormalizeUtilityHotkey(Trim(Util_Peek_Hotkey))
     if (hk = "") {
         return
     }
+    bareKey := RegExReplace(hk, "^[~*$!^+<>#]+")
+    if (bareKey = "") {
+        return
+    }
+     downSpec := "*" hk
     try {
-        Hotkey(hk, PeekHotkeyDown, "On")
-        RegisteredPeekHotkey := hk
+        Hotkey(downSpec, PeekHotkeyDown, "On")
+        RegisteredPeekHotkey := downSpec
+        PeekKeyName(bareKey)
     }
 }
 
-PeekHotkeyDown(hkName := "") {
+; remembers the physical key Peek is bound to (no separate Up hotkey: it fired early on key auto-repeat)
+PeekKeyName(newName?) {
+    static name := ""
+    if IsSet(newName) {
+        name := newName
+    }
+    return name
+}
+
+PeekHotkeyDown(*) {
     global isPeekActive
     if isPeekActive {
-        return
+        return    ; ignore Windows key auto-repeat while holding the key
     }
-    keyName := RegExReplace(hkName, "^[~*$<>^!+#]+")    ; the real key, without its modifiers
-    if (keyName = "") {
-        return
-    }
+    DebugLogEvent("Peek: key down - starting")
     PeekBegin()
-    try {
-        KeyWait(keyName)    ; held until the key is let go
-    } finally {
+    SetTimer(PeekKeyWatch, 15)
+}
+
+; Ends the peek only when the key is really released (physical state), never from an Up event
+PeekKeyWatch() {
+    global isPeekActive
+    stillDown := true
+    try stillDown := GetKeyState(PeekKeyName(), "P")
+    if (stillDown && isPeekActive) {
+        return
+    }
+    SetTimer(PeekKeyWatch, 0)
+    if isPeekActive {
+        DebugLogEvent("Peek: key physically released - ending")
         PeekEnd()
     }
 }
 
 PeekBegin() {
-    global isPeekActive, peekSavedPrimary, peekSavedExtra, targetPrimaryAlpha, targetExtraAlpha
-    isPeekActive     := true
-    peekSavedPrimary := targetPrimaryAlpha
-    peekSavedExtra   := targetExtraAlpha
-    try DebugLogEvent("Peek: started (Monitor 1 overlay " peekSavedPrimary ", other monitors " peekSavedExtra ")")
-    if (peekSavedPrimary > 0) {
-        StartPrimaryOverlayFade(0)
+    global isPeekActive, peekBypass, peekSavedPrimary, peekSavedExtra, peekSavedExtraState, peekSavedPriState, lastMonitorHotkeyTick
+    global targetPrimaryAlpha, currentPrimaryAlpha, targetExtraAlpha, currentExtraAlpha
+    global isManualBlackoutOn, isManualPrimaryDimOn, isAutoPrimaryDimmed, primaryPreDimAlpha, primaryAutoDimTick
+    global isManualExtraDimOn, isAutoExtraDimmed, manualExtraMonSet, extraMonDimmedSet, extraMonPreDimSet
+    global extraMonLastActiveTick, lastPrimaryActiveTick, lastPrimaryRealInputTick, lastExtraActiveTick
+
+    Critical "On"    ; no timer may run between the snapshot and the flag
+     peekSavedPriState := {
+        blackout: isManualBlackoutOn,   manualDim: isManualPrimaryDimOn,   autoDim: isAutoPrimaryDimmed,
+        preDim: (IsSet(primaryPreDimAlpha) ? primaryPreDimAlpha : 0),
+        dimTick: (IsSet(primaryAutoDimTick) ? primaryAutoDimTick : 0),
+        priTick: (IsSet(lastPrimaryActiveTick) ? lastPrimaryActiveTick : A_TickCount),
+        priRealTick: (IsSet(lastPrimaryRealInputTick) ? lastPrimaryRealInputTick : A_TickCount),
+        extTick: (IsSet(lastExtraActiveTick) ? lastExtraActiveTick : A_TickCount)
     }
-    if (peekSavedExtra > 0) {
-        StartExtraFade(0)
+    peekSavedExtraState := {
+        manualAll: isManualExtraDimOn,
+        autoAny:   isAutoExtraDimmed,
+        manualSet: manualExtraMonSet.Clone(),
+        autoSet:   extraMonDimmedSet.Clone(),
+        preSet:    extraMonPreDimSet.Clone(),
+        ticks:     extraMonLastActiveTick.Clone()
     }
+    peekSavedPrimary := Max(targetPrimaryAlpha, currentPrimaryAlpha)
+    hasExtraDim := (targetExtraAlpha > 0) || (currentExtraAlpha > 0)
+        || isManualExtraDimOn || isAutoExtraDimmed
+        || (manualExtraMonSet.Count > 0) || (extraMonDimmedSet.Count > 0) || (extraMonPreDimSet.Count > 0)
+    peekSavedExtra := hasExtraDim ? Max(targetExtraAlpha, currentExtraAlpha, GetActiveExtraDimAlpha()) : 0
+
+    isPeekActive := true
+    lastMonitorHotkeyTick := A_TickCount
+
+    peekBypass := true
+    try {
+        if (peekSavedPrimary > 0) {
+            StartPrimaryOverlayFade(0, 60)
+        }
+        if (peekSavedExtra > 0) {
+            StartExtraFade(0, 60)
+        }
+    } finally {
+        peekBypass := false
+    }
+    UpdateCursorVisibility()
 }
 
 PeekEnd() {
-    global isPeekActive, peekSavedPrimary, peekSavedExtra, targetPrimaryAlpha, targetExtraAlpha
-    global prevTimeIdle, lastMouseX, lastMouseY, prevLButtonDown, prevRButtonDown
-    global isManualBlackoutOn, isManualPrimaryDimOn, isAutoPrimaryDimmed, primaryPreDimAlpha
-    global isManualExtraDimOn, isAutoExtraDimmed, manualExtraMonSet, extraMonPreDimSet
+    global isPeekActive, peekBypass, peekSavedPrimary, peekSavedExtra, peekSavedExtraState, peekSavedPriState, lastMonitorHotkeyTick
+    global isManualBlackoutOn, isManualPrimaryDimOn, isAutoPrimaryDimmed, primaryPreDimAlpha, primaryAutoDimTick
+    global isManualExtraDimOn, isAutoExtraDimmed, manualExtraMonSet, extraMonDimmedSet, extraMonPreDimSet
+    global extraMonLastActiveTick, lastPrimaryActiveTick, lastPrimaryRealInputTick, lastExtraActiveTick
+
     if !isPeekActive {
         return
     }
-    ; Input made during the peek (the key, mouse moves, clicks) must not look like activity once the loops run again
-    prevTimeIdle := A_TimeIdlePhysical
-    pt := Buffer(8, 0)
-    if DllCall("GetCursorPos", "Ptr", pt.Ptr) {
-        lastMouseX := NumGet(pt, 0, "Int")
-        lastMouseY := NumGet(pt, 4, "Int")
-    }
-    prevLButtonDown := GetKeyState("LButton", "P")
-    prevRButtonDown := GetKeyState("RButton", "P")
-    try ClickLatch(&latchL, &latchR)    ; clears Windows' "button pressed since last check" bits
-    try FastWakePoll(true)              ; reset the fast wake poll's baselines
-    isPeekActive := false
+     Critical "On"
+    SetTimer(PeekKeyWatch, 0)
+    lastMonitorHotkeyTick := A_TickCount
 
-    ; Back to dimmed. Only if nothing else changed the overlay meanwhile (a tray / hotkey change during the peek wins).
-    priStillDim := isManualBlackoutOn || isManualPrimaryDimOn || isAutoPrimaryDimmed || primaryPreDimAlpha > 0
-    if (peekSavedPrimary > 0 && targetPrimaryAlpha = 0 && priStillDim) {
-        StartPrimaryOverlayFade(peekSavedPrimary)
+    ; put back EXACTLY what was saved on key-down (flags and idle timestamps), so nothing that happened during the peek survives
+    if IsObject(peekSavedPriState) {
+        s := peekSavedPriState
+        isManualBlackoutOn := s.blackout
+        isManualPrimaryDimOn := s.manualDim
+        isAutoPrimaryDimmed := s.autoDim
+        primaryPreDimAlpha := s.preDim
+        primaryAutoDimTick := s.dimTick
+        lastPrimaryActiveTick := s.priTick
+        lastPrimaryRealInputTick := s.priRealTick
+        lastExtraActiveTick := s.extTick
+        peekSavedPriState := ""
     }
-    extStillDim := isManualExtraDimOn || isAutoExtraDimmed || manualExtraMonSet.Count > 0 || extraMonPreDimSet.Count > 0
-    if (peekSavedExtra > 0 && targetExtraAlpha = 0 && extStillDim) {
-        StartExtraFade(peekSavedExtra)
+    if IsObject(peekSavedExtraState) {
+        isManualExtraDimOn     := peekSavedExtraState.manualAll
+        isAutoExtraDimmed      := peekSavedExtraState.autoAny
+        manualExtraMonSet      := peekSavedExtraState.manualSet
+        extraMonDimmedSet      := peekSavedExtraState.autoSet
+        extraMonPreDimSet      := peekSavedExtraState.preSet
+        extraMonLastActiveTick := peekSavedExtraState.ticks
+        peekSavedExtraState    := ""
+    }
+
+    peekBypass := true
+    try {
+        if (peekSavedPrimary > 0) {
+            StartPrimaryOverlayFade(peekSavedPrimary)
+        }
+        if (peekSavedExtra > 0) {
+            StartExtraFade(peekSavedExtra)
+        }
+    } finally {
+        peekBypass := false
     }
     peekSavedPrimary := 0
     peekSavedExtra   := 0
-    try DebugLogEvent("Peek: ended - screens dimmed again")
+    UpdateCursorVisibility()
+
+    ; Resync idle baselines before re-enabling idle/wake checks so releasing Peek never counts as wake input
+    CheckIdleActivity(true)
+    FastWakePoll(true)
+    isPeekActive := false
 }
 
 RegisterUtilityHotkeys()
 InitHideTrayIcon()    ; [hide-tray] start-up: hides the tray icon if the option is on
+
+; Builds the Hotkeys tab into g / tabs and returns the controls the Apply and Reset code in OpenSettingsGui needs.
+BuildHotkeysTab(g, tabs, lay, hotkeysTabIdx, monCount, priIdx, presetsTabIdx, browserTabIdx, zonesTabIdx) {
+    global Primary_Dim_Percent, UI_Dark_Mode
+
+    ; --------------------------------------------------------------------------
+    ; TAB: HOTKEYS
+    ; --------------------------------------------------------------------------
+    ; GUI -> logic: Hotkeys tab. Hotkeys.ahk
+   tabs.UseTab(hotkeysTabIdx)
+    HotkeyCaptureBoxes().Clear()
+    hkControlsMap := Map()
+    hkY := 46
+    hkW := Min(300, lay.ir - 66 - 8 - 192)     ; hotkey box; the Clear button sits right after it
+
+    Loop monCount {
+        mIdx := A_Index
+        roleLabel := (mIdx = priIdx) ? "Monitor " mIdx " (Primary)" : "Monitor " mIdx
+        monDimPct := (mIdx = priIdx) ? Primary_Dim_Percent : GetEffectiveExtraMonDimPercent(mIdx)
+        modeDesc  := (monDimPct = 100) ? "Blackout (100%)" : ("Dim (" monDimPct "%)")
+
+        boxHk := AddSectionBox(g, lay.bx, hkY, lay.bw, 62, roleLabel " — " modeDesc, UI_Dark_Mode)
+        RegisterGroupTitleTip(boxHk, 260, GetMonitorHoverInfo(mIdx))
+
+        lblHk := g.AddText("x42 y" (hkY + 28) " w144 +0x100", "Toggle Dim / Blackout")
+        hkCtrl := CreateKeyCaptureControl(g, 192, hkY + 25, hkW, GetMonitorHotkeyVar(mIdx), UI_Dark_Mode, "mon", mIdx)
+        btnClr := g.AddButton("x" (192 + hkW + 8) " y" (hkY + 24) " w66 h24", "Clear")
+
+        StyleControlTheme(lblHk, UI_Dark_Mode)
+        StyleControlTheme(btnClr, UI_Dark_Mode)
+
+        hkTip := "Click and press a key or shortcut to toggle Dim / Blackout on Monitor " mIdx " using its configured Dim Level slider. The same key can be used on several monitors to toggle them together."
+        RegisterTip(lblHk, hkTip)
+        RegisterTip(hkCtrl, hkTip)
+
+        btnClr.OnEvent("Click", MakeClearHotkeyCallback(hkCtrl, "mon", mIdx))
+
+        hkControlsMap[mIdx] := hkCtrl
+        hkY += 70
+    }
+
+    ; --- Utility hotkeys: empty = predefined default ---
+    UtilityHkCtrls.Clear()
+    boxUtil := AddSectionBox(g, lay.bx, hkY, lay.bw, 28 + 6 * 34 + 40, "Utility Hotkeys", UI_Dark_Mode)
+    utilY := hkY + 28
+    for utilItem in [["OpenSettings", "Open Settings", "Left Ctrl+Left Alt+S"]
+                   , ["CursorRestore", "Restore Cursor", "Left Ctrl+Left Alt+C"]
+                   , ["Diagnostics", "Diagnostic Report", "Left Ctrl+Left Alt+H"]
+                   , ["DevReload", "Reload Script", "Left Ctrl+Left Alt+R"]
+                   , ["Peek", "Peek (hold)", ""]
+                   , ["ToggleAll", "Toggle All Monitors", ""]] {
+        lblU := g.AddText("x42 y" (utilY + 3) " w144 +0x100", utilItem[2])
+        hkU := CreateKeyCaptureControl(g, 192, utilY, hkW, GetUtilityHotkeyVar(utilItem[1]), UI_Dark_Mode, "util", utilItem[1])
+        btnU := g.AddButton("x" (192 + hkW + 8) " y" (utilY - 1) " w66 h24", "Clear")
+        StyleControlTheme(lblU, UI_Dark_Mode)
+        StyleControlTheme(hkU, UI_Dark_Mode)
+        StyleControlTheme(btnU, UI_Dark_Mode)
+        tipU := (utilItem[1] = "Peek")
+            ? "Hold this key to undim every screen. When you let go, the screens dim again at once (no waiting for the idle timer). Leave empty to turn Peek off."
+            : (utilItem[1] = "ToggleAll")
+            ? "One key that toggles Dim / Blackout on every monitor at once, each with its own Dim Level. If any monitor is dimmed, it wakes them. Leave empty to turn it off."
+            : "Custom shortcut for " utilItem[2] ". Leave empty to use the default (" utilItem[3] ")."
+        RegisterTip(lblU, tipU)
+        RegisterTip(hkU, tipU)
+        btnU.OnEvent("Click", MakeClearHotkeyCallback(hkU, "util", utilItem[1]))
+        AddUtilityHkCtrl(utilItem[1], hkU)
+        utilY += 34
+    }
+    txtUtilHint := g.AddText("x42 y" (utilY + 2) " w" lay.iw " +0x100", "Empty = default (Left Ctrl + Left Alt + S / C / H / R). Peek and Toggle All Monitors have no default: empty = off. Right Alt / AltGr is never used.")
+    StyleControlTheme(txtUtilHint, UI_Dark_Mode, true)
+    hkY += 28 + 6 * 34 + 40 + 8
+
+    btnResetHk := g.AddButton("x28 y" (hkY + 6) " w116 h26", "Reset Defaults")
+    StyleControlTheme(btnResetHk, UI_Dark_Mode)
+    btnResetHk.OnEvent("Click", (*) => (
+          ResetHotkeyControlsToDefault(hkControlsMap),
+        ResetUtilityHotkeyControls(),
+        MarkSettingsDirty()
+    ))
+
+    ; GUI -> logic: Presets tab. Presets.ahk (the tab itself is BuildPresetsTab, in Presets.ahk)
+    tabs.UseTab(presetsTabIdx)
+    BuildPresetsTab(g, UI_Dark_Mode, presetsTabIdx)
+
+  ; GUI -> logic: Browser tab. BrowserDimmer.ahk and scripts\Zone Dimming.ahk (BuildBrowserTab, in BrowserDimmer.ahk)
+  tabs.UseTab(browserTabIdx)
+    BuildBrowserTab(g, UI_Dark_Mode, browserTabIdx, tabs)
+
+    ; GUI -> logic: Zones tab. scripts\PanelZones.ahk (PanelZones.BuildTab)
+    tabs.UseTab(zonesTabIdx)
+    PanelZones.BuildTab(g, UI_Dark_Mode)
+
+    preAutoHwnds := Map()
+    for preAutoCtl in g {
+        preAutoHwnds[preAutoCtl.Hwnd] := 1
+    }
+    ; GUI -> logic: Automation tab. scripts\App Automation.ahk
+    InitGameAutomation(g, tabs, "Automation")
+    ReflowForeignTabControls(g, preAutoHwnds)
+
+    return {hkControlsMap: hkControlsMap}
+}
+
+; ---- moved here from OLED_Engine.ahk ----
+AddUtilityHkCtrl(key, ctrl) {
+    global UtilityHkCtrls
+    UtilityHkCtrls[key] := ctrl
+}
+
+ResetUtilityHotkeyControls() {
+    global UtilityHkCtrls
+    for key, ctrl in UtilityHkCtrls {
+        try ctrl.Value := ""
+    }
+}
+
+CommitUtilityHotkeys() {
+    global UtilityHkCtrls
+    for key, ctrl in UtilityHkCtrls {
+        try SetUtilityHotkeyVar(key, ctrl.Value)
+    }
+    RegisterUtilityHotkeys()
+}
+
+ApplyLiveHotkeySlot(kind, targetId, newHk) {
+    if (kind = "mon") {
+        SetMonitorHotkeyVar(targetId, newHk)
+    } else if (kind = "util") {
+        SetUtilityHotkeyVar(targetId, newHk)
+    }
+    RegisterUtilityHotkeys()
+    RegisterAllMonitorHotkeys()
+}
+
+MakeClearHotkeyCallback(hkCtrl, kind := "", targetId := "") {
+    return (*) => (
+        hkCtrl.Value := "",
+        ApplyLiveHotkeySlot(kind, targetId, ""),
+        MarkSettingsDirty()
+    )
+}
+
+ResetHotkeyControlsToDefault(hkControlsMap) {
+    for mIdx, hkCtrl in hkControlsMap {
+        hkCtrl.Value := ""
+        SetMonitorHotkeyVar(mIdx, "")
+    }
+    RegisterAllMonitorHotkeys()
+}
+
+HotkeyCaptureBoxes() {
+    static boxes := Map()
+    static hooked := false
+    if !hooked {
+        hooked := true
+        OnMessage(0x0201, OnHotkeyBoxClick)    ; WM_LBUTTONDOWN
+    }
+    return boxes
+}
+
+CreateKeyCaptureControl(g, x, y, w, initialHk, darkMode, kind := "", targetId := "") {
+    ctrl := g.AddEdit("x" x " y" y " w" w " h24 ReadOnly -WantReturn", initialHk)
+    StyleControlTheme(ctrl, darkMode)
+    HotkeyCaptureBoxes()[ctrl.Hwnd] := { ctrl: ctrl, kind: kind, id: targetId }
+    return ctrl
+}
+
+OnHotkeyBoxClick(wParam, lParam, msg, hwnd) {
+    boxes := HotkeyCaptureBoxes()
+    if !boxes.Has(hwnd) {
+        return
+    }
+    SetTimer(CaptureNextHotkey.Bind(boxes[hwnd]), -10)
+    return 0
+}
+
+CaptureNextHotkey(slot) {
+    static capturing := false
+    if capturing {
+        return
+    }
+    capturing := true
+    ctrl := slot.ctrl
+    prevVal := ctrl.Value
+    ctrl.Value := "Press key..."
+    UnregisterAllMonitorHotkeys()
+    UnregisterAllUtilityHotkeys()
+    try {
+        ih := InputHook("L0 T5")
+        ih.KeyOpt("{All}", "E")
+        ih.KeyOpt("{LCtrl}{RCtrl}{LAlt}{RAlt}{LShift}{RShift}{LWin}{RWin}", "-E")
+        ih.Start()
+        ih.Wait()
+        if (ih.EndReason != "EndKey" || ih.EndKey = "") {
+            ctrl.Value := prevVal
+            return
+        }
+        mods := ""
+        if GetKeyState("LCtrl", "P") || GetKeyState("RCtrl", "P")
+            mods .= "^"
+        if GetKeyState("LAlt", "P") || GetKeyState("RAlt", "P")
+            mods .= "!"
+        if GetKeyState("LShift", "P") || GetKeyState("RShift", "P")
+            mods .= "+"
+        if GetKeyState("LWin", "P") || GetKeyState("RWin", "P")
+            mods .= "#"
+        newHk := mods . ih.EndKey
+        ctrl.Value := newHk
+        if (slot.kind = "mon") {
+            SetMonitorHotkeyVar(slot.id, newHk)
+        } else if (slot.kind = "util") {
+            SetUtilityHotkeyVar(slot.id, newHk)
+        }
+        MarkSettingsDirty()
+    } finally {
+        RegisterUtilityHotkeys()
+        RegisterAllMonitorHotkeys()
+        capturing := false
+    }
+}

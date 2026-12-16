@@ -255,22 +255,9 @@ SetDesktopIconsTarget(visible) {
         return
     }
 
-    if (!visible || Icon_Fade_Ms <= 0) {    ; [fade-flash-fix] hide instantly (the fade-out flashed black); wake still fades
-        SetTimer(iconFadeTimerFn, 0)
-        currentIconAlpha := targetIconAlpha
-        ApplyDesktopListViewAlpha(lvHwnd, currentIconAlpha)
-        return
-    }
-
-    diff := Abs(targetIconAlpha - currentIconAlpha)
-    if (diff = 0) {
-        ApplyDesktopListViewAlpha(lvHwnd, currentIconAlpha)
-        return
-    }
-
-    ticks := Max(1, Icon_Fade_Ms // 16)
-    activeIconFadeStep := Max(1, Ceil(diff / ticks))
-    SetTimer(iconFadeTimerFn, 16)
+    SetTimer(iconFadeTimerFn, 0)
+    currentIconAlpha := targetIconAlpha
+    ApplyDesktopListViewAlpha(lvHwnd, currentIconAlpha)
 }
 
 StepDesktopIconFade() {
@@ -437,4 +424,22 @@ DesktopIconWinEventProc(hHook, event, hwnd, idObject, idChild, idThread, eventTi
 ReassertIconsNow() {
     DebugLogEvent("Desktop icons: Explorer showed the icon list again - hiding it again")
     EnforceDesktopIconAlpha(0, true)
+}
+
+; ---- moved here from OLED_Engine.ahk (tray UI) ----
+ToggleDesktopIconsAndCursorNow(*) {
+    global Desktop_Hide_Enabled, SettingsGui, SettingsActiveTab
+    Desktop_Hide_Enabled := !Desktop_Hide_Enabled
+        if !Desktop_Hide_Enabled {
+        SetDesktopIconsTarget(true)
+    } else {
+        ResetAllIdleTimers()
+    }
+    SaveSettingsToScript()
+    SetupTrayMenu()
+    if IsObject(SettingsGui) {
+        savedTab := SettingsActiveTab
+        CloseSettingsGui()
+        OpenSettingsGui(savedTab)
+    }
 }

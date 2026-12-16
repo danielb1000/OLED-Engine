@@ -4,9 +4,12 @@
 ; Part of OLED Engine. Included by OLED_Engine.ahk (see its "FEATURE MODULES" block);
 ; do not run this file on its own. The code below was moved out of OLED_Engine.ahk unchanged.
 ;
-; Functions (6):
+; Functions (15):
 ;   IsAnyExtraDisplayHdrEnabled, GetMonitorHdrInfo, QueryWindowsPrimaryHdrState, SetMonitorHdrState,
-;   SetWindowsPrimaryHdrState, IsPrimaryDisplayHdrEnabled
+;   SetWindowsPrimaryHdrState, IsPrimaryDisplayHdrEnabled,
+;   (settings-window SDR | HDR switch) EnsureHdrSwitchEntry, CreateSdrHdrSwitch, BindSdrHdrStatusCtrl,
+;   SyncHdrSwitchMaster, UpdateSdrHdrSwitchVisual, SyncLiveHdrIndicators, ToggleMonitorHdrFromSwitch,
+;   ToggleActiveHdrSdrSwitch, ToggleHdrSdrMode
 ; ==============================================================================
 
 IsAnyExtraDisplayHdrEnabled() {
@@ -162,4 +165,170 @@ IsPrimaryDisplayHdrEnabled() {
     lastHdrCheckTick := A_TickCount
     cachedHdrState := QueryWindowsPrimaryHdrState()
     return cachedHdrState
+}
+
+; ------------------------------------------------------------------------------
+; Settings-window SDR | HDR switch and its live indicators. Moved out of OLED_Engine.ahk unchanged.
+; (The switch is painted by OnSdrHdrSwitchDraw.)
+; ------------------------------------------------------------------------------
+EnsureHdrSwitchEntry(swCtrl, monIdx := 1, isSupported := false, isHdrOn := false, isMasterEnabled := true) {
+    global HdrSwitchMap
+    if !IsObject(swCtrl) {
+        return ""
+    }
+    if !HdrSwitchMap.Has(swCtrl.Hwnd) {
+        HdrSwitchMap[swCtrl.Hwnd] := {
+            ctrl: swCtrl,
+            monIdx: monIdx,
+            supported: !!isSupported,
+            enabled: !!isHdrOn,
+            masterEnabled: !!isMasterEnabled,
+            statusCtrl: "",
+            masterChk: ""
+        }
+    }
+    return HdrSwitchMap[swCtrl.Hwnd]
+}
+
+; Clean segmented SDR | HDR toggle. It is a normal button that we paint ourselves (see OnSdrHdrSwitchDraw),
+; so every existing Click handler keeps working.
+CreateSdrHdrSwitch(guiObj, x, y, w, h, monIdx, isSupported, isHdrOn, isMasterEnabled) {
+    ctrl := guiObj.AddButton("x" x " y" y " w" w " h" h, "")
+    EnsureHdrSwitchEntry(ctrl, monIdx, isSupported, isHdrOn, isMasterEnabled)
+    ctrl.OnNotify(-12, OnSdrHdrSwitchDraw)
+    return ctrl
+}
+
+BindSdrHdrStatusCtrl(swCtrl, statusCtrl) {
+    entry := EnsureHdrSwitchEntry(swCtrl)
+    if IsObject(entry) {
+        entry.statusCtrl := statusCtrl
+    }
+}
+
+; Greys the SDR | HDR switch out (and makes it unclickable) while that monitor's "Auto dim when idle" is off
+SyncHdrSwitchMaster(swCtrl) {
+    entry := EnsureHdrSwitchEntry(swCtrl)
+    if !IsObject(entry) {
+        return
+    }
+    masterOn := true
+    if IsObject(entry.masterChk) {
+        masterOn := !!entry.masterChk.Value
+    }
+    try swCtrl.Enabled := (masterOn && entry.supported)
+    UpdateSdrHdrSwitchVisual(swCtrl, entry.supported, entry.enabled, masterOn)
+    try swCtrl.Redraw()
+}
+
+UpdateSdrHdrSwitchVisual(swCtrl, isSupported, isHdrOn, isMasterEnabled) {
+    entry := EnsureHdrSwitchEntry(swCtrl)
+    if !IsObject(entry) {
+        return
+    }
+    changed := (entry.supported != !!isSupported || entry.enabled != !!isHdrOn || entry.masterEnabled != !!isMasterEnabled)
+    entry.supported := !!isSupported
+    entry.enabled := !!isHdrOn
+    entry.masterEnabled := !!isMasterEnabled
+    if (IsObject(entry.statusCtrl) && entry.supported) {
+        newStatus := "Monitor " entry.monIdx " output is " (entry.enabled ? "HDR" : "SDR")
+        if (entry.statusCtrl.Text != newStatus) {
+            entry.statusCtrl.Text := newStatus
+        }
+    }
+    if changed {
+        swCtrl.Redraw()
+    }
+}
+
+SyncLiveHdrIndicators(*) {
+    if IsWindowDragActive() {    ; [smooth-1]
+        return
+    }
+    global HdrSwitchMap, SettingsGui, Active_HDR_Mode, cachedHdrState, lastHdrCheckTick
+    if !IsObject(SettingsGui) || HdrSwitchMap.Count = 0 {
+        return
+    }
+    ; [perf-1] Minimized or hidden Settings: nothing is visible, so do not query the display driver
+    try {
+        if (WinGetMinMax("ahk_id " SettingsGui.Hwnd) = -1 || !DllCall("IsWindowVisible", "Ptr", SettingsGui.Hwnd, "Int")) {
+            return
+        }
+    }
+    visibleSw := []
+    for hwnd, info in HdrSwitchMap {
+        try {
+            if DllCall("IsWindowVisible", "Ptr", info.ctrl.Hwnd, "Int") {
+                visibleSw.Push(info)
+            }
+        }
+    }
+    if (visibleSw.Length = 0) {
+        return    ; switches on other tabs are not visible: skip the display-driver query entirely
+    }
+    InvalidateDisplayTopoCache()
+    priIdx := MonitorGetPrimary()
+    for info in visibleSw {
+        mInfo := GetMonitorHdrInfo(info.monIdx)
+        masterEn := true
+        if IsObject(info.masterChk) {
+            masterEn := !!info.masterChk.Value
+        }
+        UpdateSdrHdrSwitchVisual(info.ctrl, mInfo.supported, mInfo.enabled, masterEn)
+        if (info.monIdx = priIdx) {
+            cachedHdrState := mInfo.enabled
+            Active_HDR_Mode := mInfo.enabled
+            lastHdrCheckTick := A_TickCount
+BackdropCheckMonitorNow(SettingsGui.Hwnd, false)
+        }
+    }
+}
+
+ToggleMonitorHdrFromSwitch(monIdx, swCtrl, statusCtrl) {
+    global isTogglingHdr, SettingsGui
+    if isTogglingHdr {
+        return
+    }
+    entry := EnsureHdrSwitchEntry(swCtrl)
+    if (!IsObject(entry) || !entry.supported) {
+        return
+    }
+    isTogglingHdr := true
+    try {
+        priIdx := MonitorGetPrimary()
+        curInfo := GetMonitorHdrInfo(monIdx)
+        nowHdr := SetMonitorHdrState(monIdx, !curInfo.enabled)
+        statusCtrl.Text := "Monitor " monIdx " output is " (nowHdr ? "HDR" : "SDR")
+        if (monIdx = priIdx) {
+            SetupTrayMenu()
+        }
+        SyncLiveHdrIndicators()
+        if IsObject(SettingsGui) {
+            BackdropCheckMonitorNow(SettingsGui.Hwnd, true)
+        }
+    } finally {
+        isTogglingHdr := false
+    }
+}
+
+ToggleActiveHdrSdrSwitch(*) {
+    global SettingsGui
+    nowHdr := SetWindowsPrimaryHdrState(!QueryWindowsPrimaryHdrState())
+    SaveSettingsToScript()
+    SetupTrayMenu()
+    SyncLiveHdrIndicators()
+    if IsObject(SettingsGui) {
+        BackdropCheckMonitorNow(SettingsGui.Hwnd, true)
+    }
+    RefreshStatsGuiFields()
+    return nowHdr
+}
+
+ToggleHdrSdrMode(*) {
+    global OLED_HDR_SDR_Mode_Enabled, lastHdrCheckTick
+    OLED_HDR_SDR_Mode_Enabled := !OLED_HDR_SDR_Mode_Enabled
+    lastHdrCheckTick := 0
+    SaveSettingsToScript()
+    SetupTrayMenu()
+    RefreshStatsGuiFields()
 }

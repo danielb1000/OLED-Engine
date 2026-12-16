@@ -9,6 +9,8 @@
 ;   BrowserChromeIsMainWindow, BrowserMonitorDimEnabled, BrowserChromeScan, BrowserChromeCreate,
 ;   BrowserChromeClear, BrowserChromeRect, BrowserChromePlace, BrowserHasToolbarPopup,
 ;   BrowserChromeKeys, BrowserIsAddressBarFocused, BrowserChromeTick
+;   Browser tab layout (moved here from OLED_Engine.ahk): BuildBrowserTab, CommitBrowserTab, BrowserLivePreview,
+;   BrowserTabClosed, FormatBrowserFade
 ; ==============================================================================
 
 BrowserChromeApplySettings() {
@@ -197,7 +199,7 @@ BrowserChromeCreate(hwnd) {
     ov := BrowserChromeNewOv(false)
     proc := ""
     try proc := WinGetProcessName(hwnd)
-    return { hwnd: hwnd, ov: ov, alpha: 0, shownAlpha: -1, shown: false, typing: false, mon: 0, off: -1
+    return { hwnd: hwnd, ov: ov, alpha: 0, shownAlpha: -1, shown: false, typing: false, wheelScrolled: false, mon: 0, off: -1
         , x: 0, y: 0, w: 0, h: 0, bh: 0, gx: 0, gy: 0, gw: 0, gh: 0, last: A_TickCount
         , sizeKey: "", measTick: 0, popTick: 0, pop: false
         , sml: 0, smr: 0, slx: 0, sly: 0, slw: 0, slh: 0, srx: 0, sry: 0, srw: 0, srh: 0
@@ -469,7 +471,7 @@ BrowserChromeRect(e) {
         R := Min(R, NumGet(monInfo, 28, "Int"))
         B := Min(B, NumGet(monInfo, 32, "Int"))
     }
-  dpi := DllCall("GetDpiForWindow", "Ptr", hwnd, "UInt")
+    dpi := DllCall("GetDpiForWindow", "Ptr", hwnd, "UInt")
     scale := (dpi ? dpi : 96) / 96
 
     off := -1
@@ -489,7 +491,7 @@ BrowserChromeRect(e) {
 
     ; Chromium browsers: measure where the web page starts (unless overridden per-browser above)
     ; [side-dim] sidebar widths: -1 = measure it, 0 = none, > 0 = fixed px at 100% scaling (0 while sidebar dimming is off)
-       sideOn := ZoneDimming._EffSideDim()
+    sideOn := ZoneDimming._EffSideDim()
     adjL := sideOn ? ZoneDimming.ResolveSideAdjust(e.proc, "L") : 0
     adjR := sideOn ? ZoneDimming.ResolveSideAdjust(e.proc, "R") : 0
     wantAuto := sideOn
@@ -681,6 +683,10 @@ BrowserHasToolbarPopup(hwnd, e) {
         if (cName = "tooltips_class32") {        ; ignore webpage hover tooltips
             continue
         }
+        exPop := DllCall("GetWindowLongPtr", "Ptr", pop, "Int", -20, "Ptr")
+        if ((exPop & 0x08000000) && (exPop & 0x80)) {        ; ignore passive tab-hover preview tooltips
+            continue
+        }
         if !DllCall("GetWindowRect", "Ptr", pop, "Ptr", rc, "Int") {
             continue
         }
@@ -819,7 +825,7 @@ BrowserChromeTick() {
             videoMons := GetMoviePlayingMonitorsCached()
         }
     }
-   dragging := IsWindowDragActive()    ; [smooth-1]
+    dragging := IsWindowDragActive()    ; [smooth-1]
     static inTick := false
     if inTick {
         return
@@ -845,17 +851,19 @@ BrowserChromeTick() {
         fg := DllCall("GetForegroundWindow", "Ptr")
         fgOwner := fg ? DllCall("GetAncestor", "Ptr", fg, "UInt", 3, "Ptr") : 0
         keyUsed := BrowserChromeKeys(&typingKey)
+        activeTyping := (A_TimeIdleKeyboard < 250)
         delayMs := Max(1, Browser_Dim_Delay_Sec) * 1000
         pct := preview ? BrowserPreviewPct : Browser_Dim_Percent
         full := Round(Max(0, Min(100, pct)) * 2.55)
         fadeMs := preview ? (IsSet(BrowserPreviewFadeMs) ? BrowserPreviewFadeMs : 350) : (IsSet(Browser_Dim_Fade_Ms) ? Browser_Dim_Fade_Ms : 350)
         step := (fadeMs <= 0) ? 255 : Max(1, Round(255 * dt / fadeMs))
 
-       for hwnd, e in BrowserOverlays {
+        for hwnd, e in BrowserOverlays {
             try {
                 if (dragging && fgOwner = hwnd) {
                     ; [smooth-1] this browser is being moved / resized: drop its overlay at once and skip the UI Automation + popup scans
                     e.typing := false
+                    e.wheelScrolled := false
                     e.alpha := 0
                     e.last := now
                     BrowserChromePlace(e)
@@ -863,18 +871,20 @@ BrowserChromeTick() {
                 }
                 if blocked {
                     e.typing := false
+                    e.wheelScrolled := false
                     if (e.alpha > 0) {
                         e.alpha := Max(0, e.alpha - step)
                         BrowserChromePlace(e)
                     }
                     continue
                 }
-                                if !BrowserChromeRect(e) {
+                if !BrowserChromeRect(e) {
                     e.alpha := 0
                     if (fgOwner = hwnd) {
                         e.last := now        ; only the focused window gets a fresh delay when it comes back
                     }
                     e.typing := false
+                    e.wheelScrolled := false
                     BrowserChromePlace(e)
                     continue
                 }
@@ -893,27 +903,43 @@ BrowserChromeTick() {
                     e.pop := false
                 }
 
+                wheelInPage := (isFg && !inStrip && !hoverSide && (underOwner = hwnd || underRoot = hwnd)
+                    && (GetKeyState("WheelUp", "P") || GetKeyState("WheelDown", "P") || GetKeyState("RButton", "P")))
+
                 addrFocused := false
                 if isFg {
+                    if activeTyping {
+                        e.wheelScrolled := false
+                    } else if wheelInPage {
+                        e.typing := false
+                        e.wheelScrolled := true
+                    }
                     uiaFocus := BrowserIsAddressBarFocused(e)
                     if (uiaFocus >= 0) {
-                        addrFocused := (uiaFocus = 1)
+                        if (uiaFocus = 0) {
+                            e.wheelScrolled := false
+                        }
+                        addrFocused := (uiaFocus = 1 && !e.wheelScrolled)
                         e.typing := addrFocused
                     } else {
                         if ((hoverStrip && GetKeyState("LButton", "P")) || (keyUsed && typingKey) || hasPopup) {
                             e.typing := true
                         }
-                        if (e.typing && (!hasPopup && (GetKeyState("Enter", "P") || GetKeyState("Escape", "P") || (GetKeyState("LButton", "P") && !hoverStrip)))) {
+                        if (e.typing && (!hasPopup && (wheelInPage || GetKeyState("Enter", "P") || GetKeyState("Escape", "P") || (GetKeyState("LButton", "P") && !hoverStrip)))) {
                             e.typing := false
                         }
                         addrFocused := e.typing
                     }
                 } else {
                     e.typing := false
+                    e.wheelScrolled := false
                 }
 
-                ; Awake while hovering strip, a toolbar menu/dropdown is open, a shortcut is pressed, or address bar is selected
+                ; Awake while hovering strip, typing in active browser, toolbar menu/dropdown is open, shortcut is pressed, or address bar is selected
                 awake := hoverStrip || hoverSide || hasPopup || (isFg && keyUsed) || addrFocused
+                if (Browser_Dim_Delay_Sec = 0) {
+                    awake := false    ; 0 = locked dimmed: hover, menus, typing and shortcuts never undim it
+                }
                 if awake {
                     e.last := now
                 }
@@ -934,10 +960,214 @@ BrowserChromeTick() {
                 BrowserChromePlace(e)
             }
         }
-   } finally {
+    } finally {
         if oldCtx {
             DllCall("SetThreadDpiAwarenessContext", "Ptr", oldCtx, "Ptr")
         }
         inTick := false
     }
+}
+
+; ------------------------------------------------------------------------------
+; BROWSER TAB (Settings window). Changes take effect with Apply / Save & Close
+; ------------------------------------------------------------------------------
+FormatBrowserFade(ms) {
+    return ms " ms"
+}
+; GUI -> logic: Browser tab. Logic: BrowserDimmer.ahk, scripts\Zone Dimming.ahk
+BuildBrowserTab(g, dark, tabIdx := 4, tabs := "") {
+    global Browser_Dim_Enabled, Browser_Dim_Percent, Browser_Dim_Delay_Sec, Browser_Dim_VideoOnly, Browser_Dim_Fade_Ms
+    global BrowserUi, SettingsLayout, SettingsTabsCtrl
+    if !IsObject(tabs) {
+        tabs := SettingsTabsCtrl
+    }
+    if !IsSet(Browser_Dim_Fade_Ms) {
+        Browser_Dim_Fade_Ms := 350
+    }
+    lay := SettingsLayout
+    st := Map("prev", (Browser_Dim_Percent < 100) ? Browser_Dim_Percent : 75)
+
+    chkOn := g.AddCheckbox("x" lay.bx " y46 w" (lay.bw - 8) " Checked" Browser_Dim_Enabled, "Dim browser tabs && toolbar when idle")
+    StyleControlTheme(chkOn, dark)
+    chkOn.SetFont("s9.5 bold " (dark ? "cFFFFFF" : "c000000"), "Segoe UI")
+
+    AddSectionBox(g, lay.bx, 72, lay.bw, 96, "Idle Delay && Size", dark)
+    tDelay := g.AddText("x" lay.ix " y99 w" lay.lblW " +0x100", "Dim after (s)")
+    edtDelay := g.AddEdit("x" lay.e1 " y96 w" lay.edW " Number Limit4")
+    udDelay := g.AddUpDown("+0x80 Range1-3600", Browser_Dim_Delay_Sec)
+    chkVid := g.AddCheckbox("x" lay.ix " y132 w" (lay.c2x + 12 - lay.ix) " Checked" Browser_Dim_VideoOnly, "Only while a video is playing on the browser's monitor")
+
+    AddSectionBox(g, lay.bx, 176, lay.bw, 166, "Dim Level && Fade  (0% = Disabled)", dark)
+    tLvl := g.AddText("x" lay.ix " y202 w" lay.dLblW " +0x100", "Dim Level")
+    sld := g.AddSlider("x" lay.dSldX " y200 w" lay.dSldW " NoTicks ToolTip +AltSubmit Range0-100", Browser_Dim_Percent)
+    txtPct := g.AddText("x" lay.dPctX " y202 w44 +0x100", Browser_Dim_Percent "%")
+    chkBlk := g.AddCheckbox("x" lay.dChkX " y201 w" lay.dChkW " Checked" (Browser_Dim_Percent = 100), "Blackout")
+
+    tFade := g.AddText("x" lay.ix " y234 w" lay.dLblW " +0x100", "Fade Speed")
+    sldFade := g.AddSlider("x" lay.dSldX " y232 w" lay.dSldW " NoTicks ToolTip +AltSubmit Range0-2000", Browser_Dim_Fade_Ms)
+    txtFade := g.AddText("x" lay.dPctX " y234 w" (lay.ir - lay.dPctX) " +0x100", FormatBrowserFade(Browser_Dim_Fade_Ms))
+
+    div := g.AddText("x" lay.ix " y266 w" lay.iw " h2 0x10")
+    btnTest := g.AddButton("x" lay.ix " y276 w132 h26", "Test Dim (3s)")
+    btnReset := g.AddButton("x" (lay.ir - lay.rstW) " y276 w" lay.rstW " h26", "Reset Defaults")
+    txtStat := g.AddText("x" lay.ix " y312 w" lay.iw " h20 +0x100", "")
+
+    for c in [tDelay, edtDelay, udDelay, chkVid, tLvl, sld, txtPct, chkBlk, tFade, sldFade, txtFade, div, btnTest, btnReset] {
+        StyleControlTheme(c, dark)
+    }
+    StyleControlTheme(txtStat, dark, true)
+
+    boxHelp := AddSectionBox(g, lay.bx, 346, lay.bw, 62, "How It Works", dark)
+    helpY := 366
+    for line in ["• Covers only tabs, address bar, and bookmarks; wakes on hover, menus, or address-bar shortcuts."
+        , "• Hidden in fullscreen. Fallback height applies to Firefox; add missing .exe names on General."] {
+        t := g.AddText("x" lay.ix " y" helpY " w" lay.iw " +0x100", line)
+        StyleControlTheme(t, dark, true)
+        t.GetPos(, , , &lineH)
+        helpY += lineH + 3
+    }
+    boxHelp.Move(, , , helpY - 346 + 4)
+    ; the Fallback height box and the "Force fallback height" switch (logic lives in Zone Dimming) are drawn in the top box
+    ZoneDimming.BuildBrowserTabUI(g, tabs, tabIdx, lay.bx, helpY + 10, lay.bw
+        , { lx: lay.c2x, ly: 99, lw: lay.lblW, ex: lay.e2, ey: 96, ew: lay.edW
+        , mx: lay.c2x + 14, my: 132, mw: lay.ir - (lay.c2x + 14) })
+
+    RegisterTip(chkOn, "Master switch for the browser toolbar dimmer. Click Apply or Save & Close to use your changes.")
+    RegisterTip(edtDelay, "Seconds the toolbar must be unused before it dims.")
+    RegisterTip(chkVid, "On: the toolbar only dims while a video plays on the same monitor.")
+    RegisterTip(sld, "How dark the strip gets. 100% is pure black (#000000).")
+    RegisterTip(chkBlk, "Sets the Dim Level to 100% pure black.")
+    RegisterTip(sldFade, "Fade-in and fade-out duration in milliseconds (0 = instant).")
+    RegisterTip(btnTest, "Dims the toolbar of every visible browser window for 3 seconds using the values shown here, even before you click Apply.")
+    RegisterTip(btnReset, "Restores the default delay, dim level and fade speed. Click Apply to keep them.")
+
+    autoCtrls := [tDelay, edtDelay, udDelay, chkVid]
+
+    OnBrToggle(*) {
+        SetControlsEnabled(autoCtrls, !!chkOn.Value)
+        MarkSettingsDirty()
+    }
+    ; Redraw without erasing the background (Redraw() erases with the default light brush = the faint box while dragging)
+    BrRedraw(c) => DllCall("RedrawWindow", "Ptr", c.Hwnd, "Ptr", 0, "Ptr", 0, "UInt", 0x0101)
+    OnBrSlider(*) {
+        txtPct.Text := sld.Value "%"
+        chkBlk.Value := (sld.Value = 100) ? 1 : 0
+        if (sld.Value < 100) {
+            st["prev"] := sld.Value
+        }
+        BrRedraw(sld)
+        MarkSettingsDirty()
+    }
+    OnBrFade(*) {
+        txtFade.Text := FormatBrowserFade(sldFade.Value)
+        BrRedraw(sldFade)
+        MarkSettingsDirty()
+    }
+    OnBrBlack(*) {
+        sld.Value := chkBlk.Value ? 100 : st["prev"]
+        txtPct.Text := sld.Value "%"
+        BrRedraw(sld)
+        MarkSettingsDirty()
+    }
+    OnBrReset(*) {
+        udDelay.Value := 4
+        chkVid.Value := 0
+        sld.Value := 100
+        txtPct.Text := "100%"
+        chkBlk.Value := 1
+        sldFade.Value := 350
+        txtFade.Text := FormatBrowserFade(350)
+        BrRedraw(sld)
+        BrRedraw(sldFade)
+        MarkSettingsDirty()
+    }
+    ReportTest() {
+        global BrowserOverlays
+        local count := 0
+        local winId, entry
+        for winId, entry in BrowserOverlays {
+            if entry.shown {
+                count += 1
+            }
+        }
+        try txtStat.Text := count ? ("Previewing on " count " browser window(s). Move Settings aside if it covers them.")
+            : "Nothing to dim: open a browser (not minimized or fullscreen) and check the level is above 0%."
+    }
+    OnBrTest(*) {
+        global BrowserPreviewUntil, BrowserPreviewPct, BrowserPreviewFadeMs
+        BrowserPreviewPct := sld.Value
+        BrowserPreviewFadeMs := sldFade.Value
+        BrowserPreviewUntil := A_TickCount + 3000
+        BrowserChromeApplySettings()
+        SetTimer(ReportTest, -700)
+    }
+
+    chkOn.OnEvent("Click", OnBrToggle)
+    chkVid.OnEvent("Click", MarkSettingsDirty)
+    edtDelay.OnEvent("Change", MarkSettingsDirty)
+    sld.OnEvent("Change", OnBrSlider)
+    sldFade.OnEvent("Change", OnBrFade)
+    chkBlk.OnEvent("Click", OnBrBlack)
+    btnTest.OnEvent("Click", OnBrTest)
+    btnReset.OnEvent("Click", OnBrReset)
+    SetControlsEnabled(autoCtrls, !!Browser_Dim_Enabled)
+
+    BrowserUi := { chkOn: chkOn, sld: sld, sldFade: sldFade, edtDelay: edtDelay, chkVid: chkVid }
+}
+
+; Called by Apply / Save & Close (the presets file is saved right after by CommitSettingsFromGui)
+CommitBrowserTab() {
+    global BrowserUi
+    global Browser_Dim_Enabled, Browser_Dim_Percent, Browser_Dim_Delay_Sec, Browser_Dim_VideoOnly, Browser_Dim_Fade_Ms
+    if !IsObject(BrowserUi) {
+        return
+    }
+    Browser_Dim_Enabled := !!BrowserUi.chkOn.Value
+    Browser_Dim_Percent := BrowserUi.sld.Value
+    Browser_Dim_Fade_Ms := BrowserUi.sldFade.Value
+    Browser_Dim_VideoOnly := !!BrowserUi.chkVid.Value
+    Browser_Dim_Delay_Sec := BrowserNum(BrowserUi.edtDelay.Value, Browser_Dim_Delay_Sec, 0, 3600)
+    ; Show what was really stored (blank or out-of-range input gets corrected)
+    if (BrowserUi.edtDelay.Value != String(Browser_Dim_Delay_Sec)) {
+        BrowserUi.edtDelay.Value := Browser_Dim_Delay_Sec
+    }
+    BrowserChromeApplySettings()
+}
+
+; Zone Dimming edits (heights, feather, sidebars, fallback height...) show up live: refresh a 3 s preview on every change
+BrowserLivePreview() {
+    global BrowserUi, BrowserPreviewUntil, BrowserPreviewPct, BrowserPreviewFadeMs
+    MarkSettingsDirty()
+    if IsObject(BrowserUi) {
+        try BrowserPreviewPct := BrowserUi.sld.Value
+        try BrowserPreviewFadeMs := BrowserUi.sldFade.Value
+    }
+    BrowserPreviewUntil := A_TickCount + 3000
+    BrowserChromeApplySettings()
+}
+
+BrowserTabClosed() {
+    global BrowserUi, BrowserPreviewUntil, BrowserPreviewFadeMs
+    BrowserUi := ""
+    BrowserPreviewUntil := 0
+    BrowserPreviewFadeMs := 350
+}
+
+; ---- moved here from OLED_Engine.ahk ----
+; ==============================================================================
+; 15/16. UTILITY HOTKEYS (Restore Cursor / Diagnostic Report / Reload Script)
+;   Defaults use LEFT Ctrl + LEFT Alt so Right Alt / AltGr (Polish ć, ą, ę...) still types normally.
+;   Custom shortcuts are set in Settings > Hotkeys. Empty = default.
+; ==============================================================================
+;   -> this section now lives in: scripts\Logging.ahk, scripts\Hotkeys.ahk
+; ==============================================================================
+; 17. BROWSER TABS & TOOLBAR DIMMER
+; One click-through black overlay per browser window, kept directly above that window in the Z-order (so anything
+; covering the browser also covers the overlay). No window ownership and no hooks: one timer does everything.
+; Only the strip above the web page is covered.
+; ==============================================================================
+; ---- Browser tab: the tab itself (BuildBrowserTab and friends) is in scripts\BrowserDimmer.ahk; BrowserNum is also used by Apply ----
+BrowserNum(txt, fallback, lo, hi) {
+    clean := Trim(StrReplace(txt, ",", ""))
+    return IsInteger(clean) ? Max(lo, Min(hi, Integer(clean))) : fallback
 }

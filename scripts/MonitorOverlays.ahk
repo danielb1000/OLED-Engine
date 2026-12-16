@@ -8,6 +8,7 @@
 ;   SetManualBlackout, StartPrimaryOverlayFade, StepPrimaryOverlayFade, ApplyPrimaryOverlayAlpha,
 ;   PositionPrimaryOverlay, StartExtraFade, ExtraEntryAlpha, StepExtraFade, FinishExtraFade,
 ;   ApplyExtraDimmerScaledAlphas, ExtraOverlayFailsafe, EnsureExtraDimmerGuis, DestroyExtraDimmerGuis
+; Settings-window UI moved here from OLED_Engine.ahk (unchanged): PreviewPrimaryDim, EndPrimaryPreview, PreviewSingleExtraMonitor, EndExtraPreview
 ; ==============================================================================
 
 SetManualBlackout(enable) {
@@ -34,6 +35,11 @@ SetManualBlackout(enable) {
 }
 
 StartPrimaryOverlayFade(alphaTarget, customFadeMs := -1) {
+    global isPeekActive, peekBypass
+    if (isPeekActive && !peekBypass) {    ; [peek] only Peek may touch the overlays while its key is held
+        DebugLogEvent("Peek: blocked Monitor 1 overlay change (target " alphaTarget ")")
+        return
+    }
     global targetPrimaryAlpha, currentPrimaryAlpha, PrimaryOverlayGui, Primary_Fade_Ms
     global primaryFadeActive, primaryFadeFrom, primaryFadeStartTick, primaryFadeMs
 
@@ -119,6 +125,11 @@ RaiseOverlayTopmost(hwnd) {
 }
 
 StartExtraFade(alphaTarget, customFadeMs := -1, previewMonIdx := 0) {
+    global isPeekActive, peekBypass
+    if (isPeekActive && !peekBypass) {    ; [peek] only Peek may touch the overlays while its key is held
+        DebugLogEvent("Peek: blocked extra overlay change (target " alphaTarget ")")
+        return
+    }
     global targetExtraAlpha, currentExtraAlpha, ExtraDimmerGuis
     global extraFadeTimerFn, extraFadeProgress
 
@@ -232,13 +243,14 @@ StepExtraFade() {
 
 FinishExtraFade() {
     global currentExtraAlpha, targetExtraAlpha, ExtraDimmerGuis
-    currentExtraAlpha := targetExtraAlpha
     if (targetExtraAlpha = 0) {
+        currentExtraAlpha := 0
         DestroyExtraDimmerGuis()
         SyncWakeHooks()
         return
     }
     ; Fade finished: pin every overlay to its FINAL alpha.
+    maxA := 0
     for entry in ExtraDimmerGuis {
         if (!IsObject(entry) || (entry.HasProp("removing") && entry.removing)) {
             continue
@@ -248,8 +260,10 @@ FinishExtraFade() {
         entry.fadeFromAlpha := finalA
         entry.fadeToAlpha   := finalA
         entry.curA          := finalA
+        maxA := Max(maxA, finalA)
         try WinSetTransparent(finalA, entry.gui.Hwnd)
     }
+    currentExtraAlpha := maxA
     keep := []
     for entry in ExtraDimmerGuis {
         if !IsObject(entry) {
@@ -334,6 +348,7 @@ EnsureExtraDimmerGuis(previewMonIdx := 0) {
         if desired.Has(entry.monIdx) {
             entry.removing := false
             try {
+                entry.gui.Opt((GetWakeMode(entry.monIdx) = 2) ? "-E0x20" : "+E0x20")
                 MonitorGet(entry.monIdx, &mLeft, &mTop, &mRight, &mBottom)
                 entry.gui.Move(mLeft, mTop, mRight - mLeft, mBottom - mTop)
             }
@@ -366,4 +381,167 @@ DestroyExtraDimmerGuis() {
         }
     }
     ExtraDimmerGuis := []
+}
+
+; ------------------------------------------------------------------------------
+; Moved out of OLED_Engine.ahk unchanged: settings-window code for this module
+; ------------------------------------------------------------------------------
+PreviewPrimaryDim(sdrPercent, hdrPercent, fadeMs, isHdrNow, sepHdrSdr := "") {
+    global isTestingPrimaryDim, OLED_HDR_SDR_Mode_Enabled
+    static endFn := ""
+    useSep := (sepHdrSdr = "") ? OLED_HDR_SDR_Mode_Enabled : !!sepHdrSdr
+    pct := (!useSep || !isHdrNow) ? sdrPercent : hdrPercent
+    alpha := Round(Max(0, Min(100, pct)) * 2.55)
+    isTestingPrimaryDim := true
+    StartPrimaryOverlayFade(alpha, fadeMs)
+    UpdateCursorVisibility()
+    if IsObject(endFn) {
+        SetTimer(endFn, 0)
+    }
+    endFn := EndPrimaryPreview.Bind(fadeMs)
+    SetTimer(endFn, -3000)
+}
+
+EndPrimaryPreview(fadeMs) {
+    global isTestingPrimaryDim, isManualBlackoutOn, isManualPrimaryDimOn, isAutoPrimaryDimmed
+    isTestingPrimaryDim := false
+    if isManualBlackoutOn {
+        StartPrimaryOverlayFade(255, fadeMs)
+    } else if (isManualPrimaryDimOn || isAutoPrimaryDimmed) {
+        StartPrimaryOverlayFade(GetActivePrimaryDimAlpha(), fadeMs)
+    } else {
+        StartPrimaryOverlayFade(0, fadeMs)
+    }
+    UpdateCursorVisibility()
+    ResetAllIdleTimers()
+}
+
+PreviewSingleExtraMonitor(monIdx, sdrPercent, hdrPercent, fadeMs, sepHdrSdr) {
+    global isTestingExtraDim
+    static endFn := ""
+    if (monIdx > GetDetectedMonitorCount() || monIdx = MonitorGetPrimary()) {
+        return
+    }
+    pct := (!sepHdrSdr || !GetMonitorHdrInfo(monIdx).enabled) ? sdrPercent : hdrPercent
+    alpha := Round(Max(0, Min(100, pct)) * 2.55)
+    isTestingExtraDim := true
+    StartExtraFade(alpha, fadeMs, monIdx)
+    if IsObject(endFn) {
+        SetTimer(endFn, 0)
+    }
+    endFn := EndExtraPreview.Bind(fadeMs)
+    SetTimer(endFn, -3000)
+}
+
+EndExtraPreview(fadeMs) {
+    global isTestingExtraDim, isManualExtraDimOn, isAutoExtraDimmed, manualExtraMonSet
+    isTestingExtraDim := false
+    if (isManualExtraDimOn || isAutoExtraDimmed || manualExtraMonSet.Count > 0) {
+        StartExtraFade(GetActiveExtraDimAlpha(), fadeMs)
+    } else {
+        StartExtraFade(0, fadeMs)
+    }
+    ResetAllIdleTimers()
+}
+
+; ---- moved here from OLED_Engine.ahk (tray UI) ----
+TogglePrimaryDimOrBlackout(*) {
+    global isManualPrimaryDimOn, isManualBlackoutOn, isAutoPrimaryDimmed
+    if (isManualBlackoutOn || isManualPrimaryDimOn || isAutoPrimaryDimmed) {
+        if isManualBlackoutOn {
+            SetManualBlackout(false)
+        }
+        isManualPrimaryDimOn := false
+        isAutoPrimaryDimmed  := false
+        StartPrimaryOverlayFade(0)
+        UpdateCursorVisibility()
+        NotifyWakeEvent()
+        LogPrimaryWake("switched off manually (hotkey / tray)")
+        ResetPrimaryIdleTimers()
+        SetupTrayMenu()
+        return
+    }
+
+    targetAlpha := GetActivePrimaryDimAlpha()
+    if (targetAlpha >= 255) {
+        SetManualBlackout(true)
+    } else if (targetAlpha > 0) {
+        isManualPrimaryDimOn := true
+        ArmManualPrimaryWake()
+        StartPrimaryOverlayFade(targetAlpha)
+        UpdateCursorVisibility()
+        NotifyDimEvent()
+        LogPrimaryDim("manual dim (hotkey / tray)")
+        SetupTrayMenu()
+    }
+}
+
+ToggleSpecificExtraMonitor(monIdx) {
+    global manualExtraMonSet, isManualExtraDimOn, isAutoExtraDimmed, extraMonDimmedSet, manualExtraStartTick
+    if (GetDetectedMonitorCount() <= 1 || monIdx = MonitorGetPrimary()) {
+        return
+    }
+    if (GetEffectiveExtraMonAlpha(monIdx) <= 0) {
+        return
+    }
+
+    ; This monitor is manually dimmed -> wake only this monitor
+    if (isManualExtraDimOn || manualExtraMonSet.Has(monIdx)) {
+        WakeManualExtraMon(monIdx)
+        return
+    }
+
+    ; Auto-dimmed extras -> wake them all and restart their idle timers (Monitor 1 untouched)
+    if isAutoExtraDimmed {
+        isAutoExtraDimmed := false
+        extraMonDimmedSet := Map()
+        StartExtraFade(0)
+        NotifyWakeEvent()
+        DebugLogEvent("Other monitors woke up - toggled with hotkey")
+        ResetExtraIdleTimers()
+        SetupTrayMenu()
+        return
+    }
+
+    manualExtraMonSet[monIdx] := true
+    DebugLogEvent("Monitor " monIdx " dimmed manually (hotkey)")
+    manualExtraStartTick := A_TickCount
+    ArmManualExtraMonWake(monIdx)
+    StartExtraFade(GetActiveExtraDimAlpha())
+    NotifyDimEvent()
+    SetupTrayMenu()
+}
+
+ToggleExtraDimNow(*) {
+    global isManualExtraDimOn, isAutoExtraDimmed, manualExtraMonSet, extraMonDimmedSet, manualExtraStartTick
+    if (GetDetectedMonitorCount() <= 1) {
+        return
+    }
+
+    if (isManualExtraDimOn || isAutoExtraDimmed || manualExtraMonSet.Count > 0) {
+        isManualExtraDimOn := false
+        isAutoExtraDimmed  := false
+        manualExtraMonSet  := Map()
+        extraMonDimmedSet  := Map()
+        StartExtraFade(0)
+        NotifyWakeEvent()
+        ResetExtraIdleTimers()
+    } else {
+        targetAlpha := GetActiveExtraDimAlpha()
+        if (targetAlpha > 0) {
+            isManualExtraDimOn := true
+            DebugLogEvent("Other monitors dimmed manually (tray)")
+            manualExtraStartTick := A_TickCount
+            priIdx := MonitorGetPrimary()
+            Loop GetDetectedMonitorCount() {
+                m := A_Index
+                if (m != priIdx) {
+                    ArmManualExtraMonWake(m)
+                }
+            }
+            StartExtraFade(targetAlpha)
+            NotifyDimEvent()
+        }
+    }
+    SetupTrayMenu()
 }

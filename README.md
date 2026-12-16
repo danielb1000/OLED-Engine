@@ -8,8 +8,6 @@ Multi-monitor OLED burn-in protection for Windows: per-category idle dimming and
 
 Get the latest version from the **[Releases page](../../releases/latest)**. Download `OLED-Engine.exe`.
 
-Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
-
 ## Install
 
 1. Put `OLED-Engine.exe` in a folder you own, such as `Documents\OLED-Engine` or `C:\Tools\OLED-Engine`. Don't use `C:\Program Files`.

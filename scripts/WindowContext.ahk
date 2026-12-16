@@ -1,20 +1,5 @@
 ﻿; ==============================================================================
 ; WindowContext.ahk  -  What is on each monitor right now: window classification, video / media / game detection, drag detection, exclusions
-;
-; Part of OLED Engine. Included by OLED_Engine.ahk (see its "FEATURE MODULES" block);
-; do not run this file on its own. The code below was moved out of OLED_Engine.ahk unchanged.
-;
-; Functions (35):
-;   IsExcludedProcessRunning, IsInGameOrFullscreenSession, GetForegroundWindowSnapshot,
-;   IsShellWindowClass, IsWindowBigOnMonitor, GetMonitorOwnerWindows, CtxPriority,
-;   ClassifyBrowserContext, ClassifyWindowContext, GetAllMonitorContexts, GetMonitorContextInfo,
-;   GetMonitorContext, GetPrimaryContext, GetExtraContext, MonCtxSummary, IsMediaActivelyPlaying,
-;   IsDisplayRequestedByApp, IsScriptWindowDrag, IsWindowDragActive, GetMoviePlayingMonitorsCached,
-;   IsMediaActivelyPlayingRaw, QueryGsmtcPlaybackState, QueryGsmtcPlaybackStateRaw,
-;   IsSilentMediaPlayerActive, HasActiveAudioSession, IsWindowFullscreenOnMonitor,
-;   IsWindowMaximizedOnMonitor, GetPlayerStatusText, IsWindowExplicitlyPaused, GetWindowMonitorIndex,
-;   IsKnownVideoTabTitle, IsWindowCoveredOnMonitor, GetMoviePlayingMonitors, IsCompGameRunning,
-;   IsCompGameOnMonitor
 ; ==============================================================================
 
 IsExcludedProcessRunning() {
@@ -22,14 +7,14 @@ IsExcludedProcessRunning() {
     if PresetNeverDimActive() {
         return true
     }
-    if (Excluded_Processes.Length = 0 && !Never_Dim_On_Share) {    ; [share-never-dim] an empty list no longer skips the screen-share check
+    if (Excluded_Processes.Length = 0 && !Never_Dim_On_Share) {
         return false
     }
 
-    if (A_TickCount - lastExcludedCheckTick < (LiveStatusFast ? 500 : 1000)) {    ; [live-fast] shorter while the Live Status is on screen
+    if (A_TickCount - lastExcludedCheckTick < (LiveStatusFast ? 500 : 1000)) {
         return cachedExcludedRunning
     }
-    if IsScriptWindowDrag() {    ; [smooth-2] keep the last answer while the Settings window is being dragged
+    if IsScriptWindowDrag() {
         return cachedExcludedRunning
     }
     lastExcludedCheckTick := A_TickCount
@@ -74,10 +59,6 @@ GetForegroundWindowSnapshot() {
     return { hwnd: fgHwnd, class: fgClass, exe: fgExe, pid: fgPid, title: fgTitle, valid: true }
 }
 
-; ------------------------------------------------------------------------------
-; PER-MONITOR ACTIVITY DETECTION
-; Every monitor now looks at ITS OWN top window instead of sharing the foreground window.
-; ------------------------------------------------------------------------------
 IsShellWindowClass(cls) {
     return (cls = "" || cls = "Progman" || cls = "WorkerW" || cls = "Shell_TrayWnd" || cls = "Shell_SecondaryTrayWnd")
 }
@@ -86,14 +67,11 @@ IsWindowBigOnMonitor(hwnd, monIdx) {
     try {
         MonitorGet(monIdx, &ml, &mt, &mr, &mb)
         WinGetPos(&wx, &wy, &ww, &wh, "ahk_id " hwnd)
-        return (ww * wh) >= ((mr - ml) * (mb - mt) * 0.10)
+        return (ww * wh) >= ((mr - ml) * (mb - mt) * 0.02)
     }
     return false
 }
 
-; Returns Map(monIdx -> [window snapshots]) with the visible stack on each monitor, from the top down to (and including)
-; the first maximized / fullscreen window. Looking at the whole visible stack (not only the single top window) means an
-; overlay, a helper window or a player's separate video window can no longer hide a paused video.
 GetMonitorOwnerWindows(fgSnap, monCount) {
     stacks := Map()
     done   := Map()
@@ -129,13 +107,16 @@ GetMonitorOwnerWindows(fgSnap, monCount) {
                 cloaked := 0
                 DllCall("dwmapi\DwmGetWindowAttribute", "Ptr", hwnd, "UInt", 14, "UInt*", &cloaked, "UInt", 4)
                 exStyle := DllCall("GetWindowLongPtr", "Ptr", hwnd, "Int", -20, "Ptr")
-                if (!cloaked && !(exStyle & 0x80) && !(exStyle & 0x20) && !(exStyle & 0x08000000)) {
+                exe := ""
+                try exe := WinGetProcessName("ahk_id " hwnd)
+                isDiscord := (StrLower(exe) = "discord.exe" || StrLower(exe) = "discordptb.exe" || StrLower(exe) = "discordcanary.exe")
+                if (!cloaked && (!(exStyle & 0x80) || isDiscord) && !(exStyle & 0x20) && !(exStyle & 0x08000000)) {
                     mi := GetWindowMonitorIndex(hwnd)
                     if (mi > 0 && !done.Has(mi) && (!stacks.Has(mi) || stacks[mi].Length < 6)) {
                         pid := WinGetPID("ahk_id " hwnd)
                         cls := WinGetClass("ahk_id " hwnd)
                         if (pid != ownPid && !IsShellWindowClass(cls) && IsWindowBigOnMonitor(hwnd, mi)) {
-                            AddWin(mi, { hwnd: hwnd, class: cls, exe: WinGetProcessName("ahk_id " hwnd), pid: pid, title: WinGetTitle("ahk_id " hwnd), valid: true, isFg: false })
+                            AddWin(mi, { hwnd: hwnd, class: cls, exe: exe, pid: pid, title: WinGetTitle("ahk_id " hwnd), valid: true, isFg: false })
                         }
                     }
                 }
@@ -148,7 +129,8 @@ GetMonitorOwnerWindows(fgSnap, monCount) {
 
 CtxPriority(ctx) {
     switch ctx {
-        case "comp_game":     return 5
+        case "comp_game":     return 6
+        case "live_stream":   return 5
         case "movie_playing": return 4
         case "normal_game":   return 3
         case "movie_paused":  return 2
@@ -156,25 +138,14 @@ CtxPriority(ctx) {
     }
 }
 
-; [browser-owner-fix] Windows reports play / pause per BROWSER PROGRAM (brave.exe), never per window. Every window of that browser
-; used to inherit the state: a video playing or paused on Monitor 1 made a maximized Brave window on Monitor 2 "playing" /
-; "paused" as well (and its 30-minute "seen" memory was polluted the same way). Now only the window that can really be the
-; one with the video owns the state: a fullscreen window, or one whose tab title is a known video site; with neither,
-; the top-most window of that browser. Every other window of the browser is treated as a normal desktop window.
 IsBrowserMediaOwner(snap, isFs) {
     return GetBrowserOwnerInfo(snap.exe).owners.Has(snap.hwnd)
 }
 
-; [minimized-owner-fix] True when the video of this browser is most likely in a MINIMIZED window (nothing visible owns it).
-; Then no visible window of that browser may be given the playing / paused state, on any monitor.
 BrowserHiddenOwnerActive(exe) {
     return GetBrowserOwnerInfo(exe).hidden
 }
 
-; Which windows of this browser can own its media state (cached 500 ms). Returns { tick, owners: Map(hwnd -> true), hidden }.
-; Owners are visible windows only. "hidden" is true when a media session exists but its window is minimized: either a minimized
-; window with a known video-site tab, or the window that owned the state before and is minimized now (remembered 30 min).
-; Minimized windows are not on any monitor, so they are never a context of their own and never fall back to another window.
 GetBrowserOwnerInfo(exe) {
     static cache := Map(), lastOwner := Map()
     exeLow := StrLower(exe)
@@ -220,7 +191,7 @@ GetBrowserOwnerInfo(exe) {
         }
     }
     hidden := false
-    if (QueryGsmtcPlaybackState(exe) != 0) {    ; a media session exists (playing / paused / stopped)
+    if (QueryGsmtcPlaybackState(exe) != 0) {
         if minimizedVideoTab {
             hidden := true
         } else if (!hasExplicit && lastOwner.Has(exeLow)) {
@@ -246,10 +217,6 @@ GetBrowserOwnerInfo(exe) {
     return info
 }
 
-; Browser video on this monitor. Returns "movie_playing", "movie_paused" or "" (not a video situation).
-; A paused fullscreen video used to fall through to "Standard game" because browsers drop / stop reporting their
-; media session after a pause. Now: paused (5) or stopped (3) counts, and a session that vanishes after having
-; been seen playing / paused is remembered for 30 minutes.
 ClassifyBrowserContext(snap, monIdx, isFs, isMax) {
     static lastMediaSeen := Map(), lastMediaTitle := Map()
     key  := snap.hwnd
@@ -257,12 +224,17 @@ ClassifyBrowserContext(snap, monIdx, isFs, isMax) {
     pb   := QueryGsmtcPlaybackState(snap.exe)
     full := (isFs || isMax)
 
-    ; Playing: GSMTC says so (4), or - for browsers whose media session Windows can't match (Firefox, some Chromium
-    ; builds) - the browser has an audible audio session while fullscreen / maximized.
-    playing := (pb = 4)
-    if (!playing && full && pb != 5 && pb != 3) {
-        try playing := HasActiveAudioSession(snap.pid, snap.exe)
+    hasAudio := false
+    try hasAudio := HasActiveAudioSession(snap.pid, snap.exe, 200)
+    isVideoTab := IsKnownVideoTabTitle(snap.title)
+
+    playing := false
+    if (isFs && (pb = 4 || hasAudio)) {
+        playing := true
+    } else if (isVideoTab && hasAudio && (pb = 4 || pb = 0)) {
+        playing := true
     }
+
     if playing {
         lastMediaSeen[key] := now, lastMediaTitle[key] := snap.title
         if (full && IsWindowCoveredOnMonitor(snap.hwnd, monIdx)) {
@@ -272,39 +244,30 @@ ClassifyBrowserContext(snap, monIdx, isFs, isMax) {
     }
 
     if !full {
-        ; [browser-owner-fix] a paused windowed video (known video-site tab) now counts as paused too
-        if ((pb = 5 || pb = 3) && IsKnownVideoTabTitle(snap.title)) {
+        if ((pb = 5 || pb = 3) && isVideoTab) {
             lastMediaSeen[key] := now, lastMediaTitle[key] := snap.title
             return "movie_paused"
         }
         return ""
     }
 
-    ; [paused-fix] A leftover / background media session (paused or stopped) said nothing about THIS maximized window, so a plain
-    ; maximized browser (no video-site tab) showed "video paused". Maximized now needs a video-site tab title or a recent
-    ; real playing; the checks below handle that. Fullscreen still counts as paused.
-    if ((pb = 5 || pb = 3) && (isFs || IsKnownVideoTabTitle(snap.title))) {
+    if ((pb = 5 || pb = 3) && (isFs || isVideoTab)) {
         lastMediaSeen[key] := now, lastMediaTitle[key] := snap.title
         return "movie_paused"
     }
 
-    ; No media session and no sound. A fullscreen browser here is a paused / idle video, never a "game".
     if isFs {
         return "movie_paused"
     }
-    ; Maximized only: use it as paused when a video was seen on this window in the last 30 minutes or the tab is a video site
-    ; [closed-tab-fix] ...but only while the window still shows the same page: closing / switching the video tab changes the
-    ; title, and the old memory used to keep the window "paused" for 30 minutes.
     if (lastMediaSeen.Has(key) && (now - lastMediaSeen[key]) < 1800000 && lastMediaTitle.Has(key) && snap.title = lastMediaTitle[key]) {
         return "movie_paused"
     }
-    if IsKnownVideoTabTitle(snap.title) {
+    if isVideoTab {
         return "movie_paused"
     }
     return ""
 }
 
-; [stuck-fix] True while a known video player program (MPC-HC, VLC, mpv...) is running. Cached 1.5 s.
 IsVideoPlayerProcessRunning() {
     global Media_Player_Processes
     static lastTick := 0, lastResult := false
@@ -325,9 +288,8 @@ IsVideoPlayerProcessRunning() {
     return lastResult
 }
 
-; Classifies ONE window as seen on ONE monitor.
 ClassifyWindowContext(snap, monIdx) {
-    global Comp_Game_Processes, Media_Player_Processes, Browser_Processes
+    global Comp_Game_Processes, Media_Player_Processes, Browser_Processes, Never_Dim_On_Share
 
     exeLow := StrLower(snap.exe)
     isFg   := (snap.HasProp("isFg") && snap.isFg)
@@ -335,6 +297,15 @@ ClassifyWindowContext(snap, monIdx) {
     for proc in Comp_Game_Processes {
         if (exeLow = StrLower(proc)) {
             return "comp_game"
+        }
+    }
+
+    if Never_Dim_On_Share {
+        try {
+            shareExes := NeverDim.GetActiveShareExes()
+            if (shareExes.Has(exeLow) || (exeLow = "applicationframehost.exe" && shareExes.Count > 0)) {
+                return "live_stream"
+            }
         }
     }
 
@@ -356,22 +327,15 @@ ClassifyWindowContext(snap, monIdx) {
     isFs  := IsWindowFullscreenOnMonitor(snap.hwnd, monIdx)
     isMax := IsWindowMaximizedOnMonitor(snap.hwnd, monIdx)
 
-   if isBrowser {
+    if isBrowser {
         if !IsBrowserMediaOwner(snap, isFs) {
-            return "desktop"    ; [browser-owner-fix] not the window with the video
+            return "desktop"
         }
         r := ClassifyBrowserContext(snap, monIdx, isFs, isMax)
         if (r != "") {
             return r
         }
-        ; Windowed video: the browser has no fullscreen / maximized video, but while one plays it keeps the display on
-        ; [stuck-fix] ES_DISPLAY_REQUIRED is system-wide: a video player (MPC-HC...) playing or even paused on another monitor
-        ; made every browser window look like a playing video. Only trust it when the browser has no media session of its own
-        ; (Windows knows nothing about it) and no video player is running that could be the one asking.
-        if (IsDisplayRequestedByApp() && !IsWindowCoveredOnMonitor(snap.hwnd, monIdx)
-            && QueryGsmtcPlaybackState(snap.exe) = 0 && !IsVideoPlayerProcessRunning()) {
-            return "movie_playing"
-        }
+        return "desktop"
     }
 
     if isMediaApp {
@@ -384,34 +348,21 @@ ClassifyWindowContext(snap, monIdx) {
         if IsMediaActivelyPlaying(snap.hwnd, snap.pid, snap.exe, snap.title) {
             return "movie_playing"
         }
-        ; A windowed player that is not clearly paused but is keeping the display on is playing
         if (IsDisplayRequestedByApp() && !IsWindowExplicitlyPaused(snap.hwnd, snap.exe, snap.title)) {
             return "movie_playing"
         }
-        ; [paused-fix] a paused player that another window (e.g. a browser you just opened) hides is not a visible paused video
         if (!isFg && IsWindowCoveredOnMonitor(snap.hwnd, monIdx)) {
             return "desktop"
         }
         return "movie_paused"
     }
 
-    if (isFg && !isBrowser) {
-        qState := 0
-        if (DllCall("shell32\SHQueryUserNotificationState", "Int*", &qState, "Int") = 0) {
-            if (qState = 3 || qState = 2) {
-                return "normal_game"
-            }
-        }
-    }
     if (isFs && !isBrowser) {
         return "normal_game"
     }
     return "desktop"
 }
 
-; Map(monIdx -> { ctx, snap, carried }) for every monitor. Cached for 150 ms so the 120 ms timer and the Live Status
-; boxes can call it freely.  carried: 0 = the monitor's own window decided, -1 = a competitive game process is running,
-; N = a game is running on Monitor N (only used when Extra_Game_Carryover_Enabled is on; Monitor 1 never carries).
 GetAllMonitorContexts(fgSnap := "") {
     global Extra_Game_Carryover_Enabled
     static cache := Map(), cacheTick := 0
@@ -507,7 +458,6 @@ GetPrimaryContext(snap := "") {
     return GetMonitorContext(MonitorGetPrimary(), snap)
 }
 
-; Legacy helper: context of the first non-primary monitor (per-monitor code should use GetMonitorContext)
 GetExtraContext(snap := "") {
     priIdx := MonitorGetPrimary()
     Loop GetDetectedMonitorCount() {
@@ -533,8 +483,6 @@ MonCtxSummary() {
     return out = "" ? "none" : out
 }
 
-; Keeps "playing" true for 3 s after the last positive reading, so a quiet scene or a short audio hiccup can't flip the screen
-; between "video playing" and "video paused" (that flip used to make Monitor 1 dim and wake over and over).
 IsMediaActivelyPlaying(hwnd, pid, exeName, cachedTitle := "") {
     static lastPlayingTick := Map()
     key := StrLower(exeName) "_" hwnd
@@ -542,7 +490,6 @@ IsMediaActivelyPlaying(hwnd, pid, exeName, cachedTitle := "") {
         lastPlayingTick[key] := A_TickCount
         return true
     }
-    ; A clear "Paused" reading ends the hold immediately - the hold only bridges readings that are merely quiet / missing
     if IsWindowExplicitlyPaused(hwnd, exeName, cachedTitle) {
         if lastPlayingTick.Has(key) {
             lastPlayingTick.Delete(key)
@@ -552,11 +499,6 @@ IsMediaActivelyPlaying(hwnd, pid, exeName, cachedTitle := "") {
     return lastPlayingTick.Has(key) && (A_TickCount - lastPlayingTick[key]) < 2000
 }
 
-; True while some app asks Windows to keep the display on (ES_DISPLAY_REQUIRED, 0x2). Browsers and video players make
-; that request while a video plays - also in a small window - and Windows lets any normal program read it, so this needs
-; no admin rights. The request is system-wide (it does not say which window made it), so callers combine it with the
-; browser / player windows they can see. Polled from the idle loop; the answer is cached for 400 ms and held for 2.5 s
-; after the last positive reading so a short gap can't flip the screen between "playing" and "idle".
 IsDisplayRequestedByApp() {
     static lastPollTick := 0, lastTrueTick := 0, lastRaw := false, lastLogged := false
     now := A_TickCount
@@ -565,9 +507,8 @@ IsDisplayRequestedByApp() {
         raw := false
         try {
             esState := Buffer(4, 0)
-            ; SystemExecutionState = 16 -> ULONG made of the ES_* flags that apps have requested
             status := DllCall("powrprof\CallNtPowerInformation", "Int", 16, "Ptr", 0, "UInt", 0, "Ptr", esState.Ptr, "UInt", 4, "Int")
-            raw := (status = 0) && ((NumGet(esState, 0, "UInt") & 0x2) != 0)   ; ES_DISPLAY_REQUIRED
+            raw := (status = 0) && ((NumGet(esState, 0, "UInt") & 0x2) != 0)
         }
         lastRaw := raw
         if raw {
@@ -582,9 +523,6 @@ IsDisplayRequestedByApp() {
     return lastRaw || (now - lastTrueTick) < 2500
 }
 
-; [smooth-2] True while THIS script's own window (the Settings window) is being dragged / resized. That move loop runs on the
-; script's own thread, so any timer callback that fires meanwhile delays the window directly. Asks for this thread's state
-; (not the foreground thread's), so dragging other programs' windows never matches.
 IsScriptWindowDrag() {
     static gti := Buffer(A_PtrSize = 8 ? 72 : 48, 0)
     NumPut("UInt", gti.Size, gti, 0)
@@ -594,8 +532,6 @@ IsScriptWindowDrag() {
     return (NumGet(gti, 4, "UInt") & 0x2) != 0
 }
 
-; [smooth-1] True while the user is moving / resizing a window by its title bar or edge (GUI_INMOVESIZE on the foreground thread).
-; Used to keep the heavy background scans from running in the middle of a drag.
 IsWindowDragActive() {
     static gti := Buffer(A_PtrSize = 8 ? 72 : 48, 0)
     NumPut("UInt", gti.Size, gti, 0)
@@ -608,16 +544,50 @@ IsWindowDragActive() {
 GetMoviePlayingMonitorsCached() {
     global LiveStatusFast
     static cachedMons := Map(), lastScanTick := 0
-    if (A_TickCount - lastScanTick < (LiveStatusFast ? 500 : 1500)) {    ; [live-fast] shorter while the Live Status is on screen;    ; [smooth-1] was 700 ms
+    if (A_TickCount - lastScanTick < (LiveStatusFast ? 500 : 1500)) {
         return cachedMons
     }
-    if IsWindowDragActive() {    ; [smooth-1] never run the all-windows scan (COM / media-session calls) mid-drag; reuse the last result
+    if IsWindowDragActive() {
         return cachedMons
     }
     lastScanTick := A_TickCount
     cachedMons := GetMoviePlayingMonitors()
     return cachedMons
 }
+
+GetLiveStreamMonitors() {
+    global Never_Dim_On_Share
+    streamMons := Map()
+    if !Never_Dim_On_Share {
+        return streamMons
+    }
+    shareExes := Map()
+    try shareExes := NeverDim.GetActiveShareExes()
+    if (shareExes.Count = 0) {
+        return streamMons
+    }
+    for hwnd in WinGetList() {
+        try {
+            if !DllCall("IsWindowVisible", "Ptr", hwnd, "Int") {
+                continue
+            }
+            cloaked := 0
+            DllCall("dwmapi\DwmGetWindowAttribute", "Ptr", hwnd, "UInt", 14, "UInt*", &cloaked, "UInt", 4)
+            if (cloaked != 0 || WinGetMinMax("ahk_id " hwnd) = -1) {
+                continue
+            }
+            exeLow := StrLower(WinGetProcessName("ahk_id " hwnd))
+            if (shareExes.Has(exeLow) || (exeLow = "applicationframehost.exe" && shareExes.Count > 0)) {
+                monIdx := GetWindowMonitorIndex(hwnd)
+                if (monIdx > 0) {
+                    streamMons[monIdx] := true
+                }
+            }
+        }
+    }
+    return streamMons
+}
+
 IsMediaActivelyPlayingRaw(hwnd, pid, exeName, cachedTitle := "") {
     title := ""
     try {
@@ -633,14 +603,11 @@ IsMediaActivelyPlayingRaw(hwnd, pid, exeName, cachedTitle := "") {
     if (st = "playing") {
         return true
     }
-    ; [fullscreen-fix] MPC-HC / MPC-BE without a visible status label (fullscreen): the title-based "silent player" guess
-    ; below would call any loaded file "playing", even when paused. Use the audio / media-session logic instead.
     exeLowR := StrLower(exeName)
     if (InStr(exeLowR, "mpc-hc") || InStr(exeLowR, "mpc-be")) {
         return !IsWindowExplicitlyPaused(hwnd, exeName, title)
     }
 
-    ; Primary: WinRT Global System Media Transport Controls (works when muted or zero volume)
     gsmtcState := QueryGsmtcPlaybackState(exeName)
     if (gsmtcState = 4) {
         return true
@@ -649,12 +616,10 @@ IsMediaActivelyPlayingRaw(hwnd, pid, exeName, cachedTitle := "") {
         return false
     }
 
-    ; Backup 1: Media player window/control heuristics for silent or no-audio-track files
     if IsSilentMediaPlayerActive(hwnd, exeName, title) {
         return true
     }
 
-    ; Backup 2: WASAPI audio session / peak meter
     return HasActiveAudioSession(pid, exeName)
 }
 
@@ -724,7 +689,6 @@ class MediaSessionMonitor {
         status := 0
         ComCall(7, this.AsyncInfo, "Int*", &status)
         if (status = 0) {
-            ; Retain the request until it finishes, even after asking Windows to cancel it.
             if (!this.CancelRequested && now - this.RequestStarted >= 15000) {
                 this.CancelRequested := true
                 try ComCall(9, this.AsyncInfo)
@@ -768,7 +732,6 @@ class MediaSessionMonitor {
                 ComCall(0, this.Operation, "Ptr", asyncInfoId, "Ptr*", &pAsyncInfo := 0)
                 this.AsyncInfo := ComValue(13, pAsyncInfo, 1)
             } catch {
-                ; A request whose status cannot be read stays disabled until app exit.
                 this.NextCheck := 0x7FFFFFFFFFFFFFFF
             }
         } finally {
@@ -839,7 +802,6 @@ class MediaSessionMonitor {
 
 IsSilentMediaPlayerActive(hwnd, exeName, title) {
     exeLow := StrLower(exeName)
-    ; MPC-HC / MPC-BE: shows "Playing" in status bar or active media filename in title
     if (InStr(exeLow, "mpc-hc") || InStr(exeLow, "mpc-be")) {
         try {
             for ctrl in WinGetControls("ahk_id " hwnd) {
@@ -853,11 +815,9 @@ IsSilentMediaPlayerActive(hwnd, exeName, title) {
         }
         return (title != "" && title != "Media Player Classic Home Cinema" && title != "MPC-BE")
     }
-    ; VLC: active file loaded when title has a media name prefix
     if (exeLow = "vlc.exe") {
         return (InStr(title, " - VLC media player") && title != "VLC media player")
     }
-    ; mpv: active file loaded when title has a media name prefix
     if (exeLow = "mpv.exe") {
         return (InStr(title, " - mpv") && title != "mpv")
     }
@@ -865,95 +825,86 @@ IsSilentMediaPlayerActive(hwnd, exeName, title) {
 }
 
 HasActiveAudioSession(targetPid, targetExe, maxAgeMs := 800) {
-    static audioCache := Map()
+    static audioCache := Map(), enumerator := 0
     cacheKey := targetPid "_" StrLower(targetExe)
     now := A_TickCount
     if (audioCache.Has(cacheKey) && (now - audioCache[cacheKey].tick) < maxAgeMs) {
         return audioCache[cacheKey].active
     }
     isActive := false
-    targetExeLow := StrLower(targetExe)
 
     try {
-        enumerator := ComObject("{BCDE0395-E52F-467C-8E3D-C4579291692E}", "{A95664D2-9614-4F35-A746-DE8DB63617E6}")
-        pDevice := 0
-        ComCall(4, enumerator, "UInt", 0, "UInt", 1, "Ptr*", &pDevice)
-        if pDevice {
-            device := ComValue(13, pDevice, 1)
-            iidMgr2 := Buffer(16, 0)
-            DllCall("ole32\CLSIDFromString", "Str", "{77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F}", "Ptr", iidMgr2.Ptr)
-            pMgr := 0
-            ComCall(3, device, "Ptr", iidMgr2.Ptr, "UInt", 23, "Ptr", 0, "Ptr*", &pMgr)
-            if pMgr {
-                mgr := ComValue(13, pMgr, 1)
-                pEnum := 0
-                ComCall(5, mgr, "Ptr*", &pEnum)
-                if pEnum {
-                    enum := ComValue(13, pEnum, 1)
-                    count := 0
-                    ComCall(3, enum, "Int*", &count)
-                    iidCtrl2 := Buffer(16, 0)
-                    DllCall("ole32\CLSIDFromString", "Str", "{BFB7FF88-7239-4FC9-8FA2-07C950BE9C6D}", "Ptr", iidCtrl2.Ptr)
-                    iidMeter := Buffer(16, 0)
-                    DllCall("ole32\CLSIDFromString", "Str", "{C02216F6-8C67-4B5B-9D00-D008E73E0064}", "Ptr", iidMeter.Ptr)
-
-                    Loop count {
-                        pCtrl := 0
-                        ComCall(4, enum, "Int", A_Index - 1, "Ptr*", &pCtrl)
-                        if pCtrl {
-                            ctrl := ComValue(13, pCtrl, 1)
-                            state := 0
-                            ComCall(3, ctrl, "Int*", &state)
-                            if (state = 1) {
-                                pCtrl2 := 0
-                                if (ComCall(0, ctrl, "Ptr", iidCtrl2.Ptr, "Ptr*", &pCtrl2, "Int") = 0 && pCtrl2) {
-                                    ctrl2 := ComValue(13, pCtrl2, 1)
-                                    sPid := 0
-                                    ComCall(14, ctrl2, "UInt*", &sPid)
-                                    matched := (sPid = targetPid)
-                                    if (!matched && sPid > 0) {
-                                        sExe := ""
-                                        try sExe := StrLower(ProcessGetName(sPid))
-                                        if (sExe = targetExeLow || (targetExeLow = "stremio.exe" && sExe = "stremio-runtime.exe")) {
-                                            matched := true
-                                        }
-                                    }
-                                    if matched {
-                                        pMeter := 0
-                                        if (ComCall(0, ctrl, "Ptr", iidMeter.Ptr, "Ptr*", &pMeter, "Int") = 0 && pMeter) {
-                                            meter := ComValue(13, pMeter, 1)
-                                            peak := 0.0
-                                            ComCall(3, meter, "Float*", &peak)
-                                            if (peak > 0.0001) {
-                                                isActive := true
-                                            }
-                                            meter := 0
-                                        } else {
-                                            isActive := true
-                                        }
-                                    }
-                                    ctrl2 := 0
-                                }
-                            }
-                            ctrl := 0
-                            if isActive {
-                                break
-                            }
-                        }
-                    }
-                    enum := 0
+        if !enumerator {
+            enumerator := ComObject("{BCDE0395-E52F-467C-8E3D-C4579291692E}", "{A95664D2-9614-4F35-A746-DE8DB63617E6}")
+        }
+        devices := ComValue(13, 0)
+        ComCall(3, enumerator, "UInt", 0, "UInt", 1, "Ptr*", devices)
+        count := 0
+        ComCall(3, devices, "UInt*", &count)
+        targetExeLow := StrLower(targetExe)
+        Loop count {
+            try {
+                device := ComValue(13, 0)
+                ComCall(4, devices, "UInt", A_Index - 1, "Ptr*", device)
+                if HasActiveAudioSessionOnDevice(device, targetPid, targetExeLow) {
+                    isActive := true
+                    break
                 }
-                mgr := 0
             }
-            device := 0
         }
     }
-    ; Window and process IDs accumulate during long sessions. Bound this cache.
     if (audioCache.Count >= 128 && !audioCache.Has(cacheKey)) {
         audioCache.Clear()
     }
     audioCache[cacheKey] := { tick: now, active: isActive }
     return isActive
+}
+
+HasActiveAudioSessionOnDevice(device, targetPid, targetExeLow) {
+    iidMgr2 := Buffer(16, 0)
+    DllCall("ole32\CLSIDFromString", "Str", "{77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F}", "Ptr", iidMgr2.Ptr)
+    manager := ComValue(13, 0)
+    ComCall(3, device, "Ptr", iidMgr2.Ptr, "UInt", 23, "Ptr", 0, "Ptr*", manager)
+
+    sessions := ComValue(13, 0)
+    ComCall(5, manager, "Ptr*", sessions)
+    count := 0
+    ComCall(3, sessions, "Int*", &count)
+    Loop count {
+        try {
+            session := ComValue(13, 0)
+            ComCall(4, sessions, "Int", A_Index - 1, "Ptr*", session)
+            state := 0
+            ComCall(3, session, "Int*", &state)
+            if (state != 1) {
+                continue
+            }
+
+            session2 := ComObjQuery(session, "{BFB7FF88-7239-4FC9-8FA2-07C950BE9C6D}")
+            pid := 0
+            ComCall(14, session2, "UInt*", &pid)
+            if (pid != targetPid) {
+                exe := ""
+                if (pid > 0) {
+                    try exe := StrLower(ProcessGetName(pid))
+                }
+                if (exe = "" || (exe != targetExeLow && !(targetExeLow = "stremio.exe" && exe = "stremio-runtime.exe"))) {
+                    continue
+                }
+            }
+
+            try meter := ComObjQuery(session, "{C02216F6-8C67-4B5B-9D00-D008E73E0064}")
+            catch {
+                return true
+            }
+            peak := 0.0
+            ComCall(3, meter, "Float*", &peak)
+            if (peak > 0.002) {
+                return true
+            }
+        }
+    }
+    return false
 }
 
 IsWindowFullscreenOnMonitor(hwnd, monIndex) {
@@ -991,14 +942,10 @@ IsWindowMaximizedOnMonitor(hwnd, monIdx) {
     return false
 }
 
-; Reads the player's own status label ("Playing" / "Paused" / "Stopped", e.g. MPC-HC / MPC-BE). Returns "playing", "paused", "stopped" or "".
-; This is the most direct and instant signal, so it is checked before any cached system-wide media state.
 GetPlayerStatusText(hwnd, onlyVisible := true) {
     try {
         for ctrl in WinGetControls("ahk_id " hwnd) {
             if InStr(ctrl, "Static") {
-                ; [fullscreen-fix] MPC-HC / MPC-BE hide their status bar in fullscreen; the hidden label keeps old text
-                ; (e.g. "Paused"), which made a playing fullscreen video look paused. Only read labels that are visible.
                 try {
                     if (onlyVisible && !DllCall("IsWindowVisible", "Ptr", ControlGetHwnd(ctrl, "ahk_id " hwnd), "Int")) {
                         continue
@@ -1034,24 +981,20 @@ IsWindowExplicitlyPaused(hwnd, exeName, cachedTitle := "") {
         return false
     }
     gsmtc := QueryGsmtcPlaybackState(exeName)
-    ; [fullscreen-fix] MPC-HC / MPC-BE: no visible status label (fullscreen) -> do not trust "Stopped" / stale session data.
-    ; Playing = Windows says so, the display is kept on, or the player has audible audio.
     exeLow := StrLower(exeName)
     if (InStr(exeLow, "mpc-hc") || InStr(exeLow, "mpc-be")) {
         static lastSignalTick := Map()
         key := hwnd
         audioOn := false
-        try audioOn := HasActiveAudioSession(WinGetPID("ahk_id " hwnd), exeName, 150)    ; [instant-pause] fresh audio reading (150 ms)
-        ; [instant-pause] the player's own (hidden) status label: "Paused" + no sound = paused right now, no hold
+        try audioOn := HasActiveAudioSession(WinGetPID("ahk_id " hwnd), exeName, 150)
         hiddenSt := ""
         try hiddenSt := GetPlayerStatusText(hwnd, false)
         labelPaused := ((hiddenSt = "paused" || hiddenSt = "stopped") && gsmtc != 4 && !audioOn)
         if (gsmtc = 4 || audioOn) {
             lastSignalTick[key] := A_TickCount
         } else if ((gsmtc = 5 || labelPaused) && lastSignalTick.Has(key)) {
-            lastSignalTick.Delete(key)    ; Windows / the player says "paused" -> no hold, pause is detected at once
+            lastSignalTick.Delete(key)
         }
-        ; keep "playing" for 1.5 s after the last signal so a quiet scene does not flip to paused
         held := lastSignalTick.Has(key) && (A_TickCount - lastSignalTick[key]) < 1500
         paused := (gsmtc = 5) || labelPaused || !(gsmtc = 4 || audioOn || held)
         try MpcDebugLog(hwnd, title, st, gsmtc, audioOn, held, paused)
@@ -1060,8 +1003,6 @@ IsWindowExplicitlyPaused(hwnd, exeName, cachedTitle := "") {
     return (gsmtc = 5 || gsmtc = 3)
 }
 
-; [mpc-debug] Writes what the pause detection sees for MPC-HC / MPC-BE to the debug log, only when something changes.
-; Look for "MPC signals" lines in the log.
 MpcDebugLog(hwnd, title, st, gsmtc, audioOn, held, paused) {
     static lastSig := "", lastTick := 0
     labels := ""
@@ -1125,7 +1066,6 @@ GetWindowMonitorIndex(hwnd) {
 }
 
 IsKnownVideoTabTitle(title) {
-    ; Whole words only: "Plex" must not match "Complex", "Max" must not match "Maximum", "Kick" must not match "Kickstarter"
     static sites := "YouTube|Twitch|Netflix|Prime Video|Disney\+|Crunchyroll|Plex|Jellyfin|Emby|Vimeo|Kick|Bilibili|Dailymotion|Hulu|Max"
     static pat := "i)(?<![a-z0-9])(" sites ")(?![a-z0-9])"
     static onlySite := "i)^\s*(" sites ")\s*$"
@@ -1133,8 +1073,6 @@ IsKnownVideoTabTitle(title) {
     if !RegExMatch(title, pat) {
         return false
     }
-    ; [home-page-fix] the site's start / browse page is only the site name ("YouTube", "(3) YouTube", "Netflix - Brave"): that is
-    ; not a video, so it must not count as "video paused". A video page has more in the title ("Some video - YouTube").
     t := RegExReplace(title, browserTail)
     t := RegExReplace(t, "^\(\d+\)\s*")
     if RegExMatch(t, onlySite) {
@@ -1163,10 +1101,6 @@ IsWindowCoveredOnMonitor(targetHwnd, monIdx) {
     tArea   := tW * tH
     ownPid  := DllCall("GetCurrentProcessId", "UInt")
 
-    ; [covered-fix] A MAXIMIZED window's rectangle reaches ~8 px under the taskbar, so the (always on top) taskbar counted as
-    ; "a window covering the video" and every maximized video came out as "desktop" (fullscreen only worked because the
-    ; taskbar is hidden then). Now the taskbar / desktop, this script's own windows and tool windows never count, and a window
-    ; only covers the video when it hides at least half of it.
     hCur := DllCall("GetTopWindow", "Ptr", 0, "Ptr")
     while (hCur && hCur != targetHwnd) {
         if (hCur != A_ScriptHwnd && DllCall("IsWindowVisible", "Ptr", hCur, "Int")) {
@@ -1226,7 +1160,7 @@ GetMoviePlayingMonitors() {
                 continue
             }
             cloaked := 0
-            DllCall("dwmapi\DwmGetWindowAttribute", "Ptr", hwnd, "UInt", 14, "Int*", &cloaked, "UInt", 4)
+            DllCall("dwmapi\DwmGetWindowAttribute", "Ptr", hwnd, "UInt", 14, "UInt*", &cloaked, "UInt", 4)
             if (cloaked != 0) {
                 continue
             }
@@ -1323,14 +1257,6 @@ GetMoviePlayingMonitors() {
         repExe := winList[1].exe
         pb := checkGsmtc(repExe)
 
-        hasFs := false
-        for w in winList {
-            if (w.fsMon > 0) {
-                hasFs := true
-                break
-            }
-        }
-
         isMediaExe := false
         for mProc in Media_Player_Processes {
             if (StrLower(repExe) = StrLower(mProc)) {
@@ -1352,47 +1278,31 @@ GetMoviePlayingMonitors() {
             continue
         }
 
-        ; "Playing" is only known per BROWSER PROGRAM (all of its windows together), never per window. Marking every maximized
-        ; window of that browser made an unrelated page on another monitor count as a movie, so that monitor never dimmed.
-        ; Now only a window that can really be the one playing is marked: a fullscreen window, or one whose tab title is a
-        ; known video site; with neither, only the top-most browser window (and only if nothing covers it).
-        playing := (pb = 4)
-        if (!playing && pb != 5 && pb != 3) {
-            ; No media-session answer: fall back to "this browser has audible audio", checked on its maximized / fullscreen windows
-            for w in winList {
-                if (w.monIdx > 0 && WinExist("ahk_id " w.hwnd)) {
-                    try {
-                        if (WinGetMinMax("ahk_id " w.hwnd) = 1 || w.fsMon > 0) {
-                            wPid := 0
-                            try wPid := WinGetPID("ahk_id " w.hwnd)
-                            if (wPid > 0 && HasActiveAudioSession(wPid, w.exe)) {
-                                playing := true
-                                break
-                            }
-                        }
+        playing := false
+        for w in winList {
+            if (w.monIdx > 0 && WinExist("ahk_id " w.hwnd)) {
+                try {
+                    wPid := WinGetPID("ahk_id " w.hwnd)
+                    hasAud := (wPid > 0 && HasActiveAudioSession(wPid, w.exe, 200))
+                    if (w.fsMon > 0 && (pb = 4 || hasAud)) {
+                        playing := true
+                        break
+                    }
+                    if (IsKnownVideoTabTitle(w.title) && hasAud && (pb = 4 || pb = 0)) {
+                        playing := true
+                        break
                     }
                 }
             }
         }
         if playing {
-            matchedVideoTab := false
             for w in winList {
                 if (w.monIdx > 0 && (w.fsMon > 0 || IsKnownVideoTabTitle(w.title)) && WinExist("ahk_id " w.hwnd)) {
                     try {
                         isMaxOrFs := (WinGetMinMax("ahk_id " w.hwnd) = 1 || IsWindowFullscreenOnMonitor(w.hwnd, w.monIdx))
                         if (!isMaxOrFs || !IsWindowCoveredOnMonitor(w.hwnd, w.monIdx)) {
                             activeMons[w.monIdx] := true
-                            matchedVideoTab := true
                         }
-                    }
-                }
-            }
-            w1 := winList[1]
-            if (!matchedVideoTab && !BrowserHiddenOwnerActive(repExe) && w1.monIdx > 0 && WinExist("ahk_id " w1.hwnd)) {    ; [minimized-owner-fix]
-                try {
-                    isMaxOrFs1 := (WinGetMinMax("ahk_id " w1.hwnd) = 1 || IsWindowFullscreenOnMonitor(w1.hwnd, w1.monIdx))
-                    if (!isMaxOrFs1 || !IsWindowCoveredOnMonitor(w1.hwnd, w1.monIdx)) {
-                        activeMons[w1.monIdx] := true
                     }
                 }
             }
@@ -1419,8 +1329,6 @@ IsCompGameRunning() {
     return false
 }
 
-; True when a competitive game is running AND its own window is on this monitor (a monitor that merely
-; inherited the game state through "game carryover" does not count).
 IsCompGameOnMonitor(mon) {
     if !IsCompGameRunning() {
         return false

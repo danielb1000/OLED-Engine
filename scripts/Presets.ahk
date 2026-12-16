@@ -2,15 +2,16 @@
 ; Presets.ahk  -  Per-app presets: data model, matching the running / focused app, reading and writing the presets ini
 ;
 ; Part of OLED Engine. Included by OLED_Engine.ahk (see its "FEATURE MODULES" block);
-; do not run this file on its own. The code below was moved out of OLED_Engine.ahk unchanged.
+; do not run this file on its own. The code below was moved out of OLED_Engine.ahk unchanged (the tab builder was moved there last).
 ;
-; Functions (29):
+; Functions (31):
 ;   NewPresetObj, PresetMax, PresetInt, InvalidatePresetCache, ClonePresetObj, PresetExeName,
 ;   PresetNormalizeExe, PresetHasExe, PresetNameTaken, PresetUniqueName, PresetSanitize,
 ;   PresetConflictName, PresetIsPinned, PresetTemplates, GetPresetForegroundExe, PresetAppRunning,
 ;   GetActivePresetIdx, GetPresetValue, PresetNeverDimActive, GetDesktopIdleSec, PresetTaskbarTarget,
 ;   PresetApplyTaskbar, ParsePresetsText, PresetToIniText, PresetsToIniText, LoadPresetsFromIni,
-;   PresetNotifySaveFailure, SavePresetsToIni, PresetSummaryText
+;   PresetNotifySaveFailure, SavePresetsToIni, PresetSummaryText,
+;   PresetPickRunningApps, BuildPresetsTab (the Presets tab layout and its "pick from running programs" window)
 ; ==============================================================================
 
 ; ------------------------------------------------------------------------------
@@ -576,4 +577,757 @@ PresetSummaryText(p) {
         parts.Push("Shares an app with '" cf "' (higher in the list), which wins.")
     }
     return JoinArray(parts, " ")
+}
+
+; ------------------------------------------------------------------------------
+; PRESETS - "pick from running programs" window (returns an array of .exe names, empty if cancelled)
+; ------------------------------------------------------------------------------
+PresetPickRunningApps(owner, dark, p) {
+    result := []
+    seen := Map()
+    ownPid := ProcessExist()
+    for hwnd in WinGetList() {
+        exe := ""
+        title := ""
+        try {
+            if (DllCall("IsWindowVisible", "Ptr", hwnd, "Int") && !(WinGetExStyle("ahk_id " hwnd) & 0x80)) {
+                title := WinGetTitle("ahk_id " hwnd)
+                if (WinGetPID("ahk_id " hwnd) != ownPid) {
+                    exe := WinGetProcessName("ahk_id " hwnd)
+                }
+            }
+        }
+        if (exe = "" || title = "" || title = "Program Manager" || seen.Has(StrLower(exe)) || PresetHasExe(p, exe)) {
+            continue
+        }
+        seen[StrLower(exe)] := Map("exe", exe, "title", title)
+    }
+    if (seen.Count = 0) {
+        owner.Opt("+OwnDialogs")
+        MsgBox("No other open programs were found (or they are already in this preset).`n`nOpen the program first, or use 'Type an .exe name'.", "Add a running program", "Iconi")
+        return result
+    }
+    lst := ""
+    for k in seen {
+        lst .= k "`n"
+    }
+    order := StrSplit(Sort(RTrim(lst, "`n")), "`n")
+
+    pg := Gui("+Owner" owner.Hwnd " +ToolWindow", "Add a running program")
+    ApplyGuiTheme(pg, dark)
+    pg.MarginX := 14
+    pg.MarginY := 12
+    pg.AddText("w500", "Pick one or more programs (hold Ctrl or Shift to select several).")
+    lv := pg.AddListView("w500 r14", ["Program", "Window title"])
+    for key in order {
+        it := seen[key]
+        lv.Add(, it["exe"], it["title"])
+    }
+    lv.ModifyCol(1, 190)
+    lv.ModifyCol(2, 290)
+    StyleControlTheme(lv, dark)
+    btnOk := pg.AddButton("xm y+12 w150 h28 Default", "Add Selected")
+    btnCancel := pg.AddButton("x+8 yp w100 h28", "Cancel")
+    StyleControlTheme(btnOk, dark)
+    StyleControlTheme(btnCancel, dark)
+
+    DoOk(*) {
+        local rowNo := 0
+        local chosen := []
+        while (rowNo := lv.GetNext(rowNo)) {
+            chosen.Push(lv.GetText(rowNo, 1))
+        }
+        if (chosen.Length = 0) {
+            return
+        }
+        for nm in chosen {
+            result.Push(nm)
+        }
+        pg.Destroy()
+    }
+    DoCancel(*) {
+        pg.Destroy()
+    }
+    btnOk.OnEvent("Click", DoOk)
+    btnCancel.OnEvent("Click", DoCancel)
+    lv.OnEvent("DoubleClick", DoOk)
+    pg.OnEvent("Close", DoCancel)
+    pg.OnEvent("Escape", DoCancel)
+
+    try {
+        owner.Opt("+Disabled")
+        pg.Show()
+        WinWaitClose("ahk_id " pg.Hwnd)
+    } finally {
+        owner.Opt("-Disabled")
+        try WinActivate("ahk_id " owner.Hwnd)
+    }
+    return result
+}
+
+; GUI -> logic: Presets tab. Logic: Presets.ahk
+; ------------------------------------------------------------------------------
+; PRESETS TAB
+; ------------------------------------------------------------------------------
+BuildPresetsTab(g, dark, tabIdx := 0) {
+    global Presets, SettingsLayout, SettingsTabsCtrl
+    lay := SettingsLayout
+    state := Map("busy", false, "sel", 0)
+    gHwnd := g.Hwnd
+    arrow := Chr(0x25BE)
+
+    ; ---- top row: preset picker + list actions ----
+    tbW := 76
+    moreX := lay.ir - tbW
+    delX := moreX - 6 - tbW
+    dupX := delX - 6 - tbW
+    newX := dupX - 6 - tbW
+    lblPreset := g.AddText("x28 y49 w60 +0x100", "Preset")
+    ddl := g.AddDropDownList("x92 y45 w" (newX - 8 - 92))
+    btnNew := g.AddButton("x" newX " y44 w" tbW " h26", "New " arrow)
+    btnDup := g.AddButton("x" dupX " y44 w" tbW " h26", "Duplicate")
+    btnDel := g.AddButton("x" delX " y44 w" tbW " h26", "Delete")
+    btnMore := g.AddButton("x" moreX " y44 w" tbW " h26", "More " arrow)
+    txtActive := g.AddText("x28 y76 w" (lay.bw - 6) " h20 +0x100", "")
+
+    ; ---- selected preset ----
+    AddSectionBox(g, lay.bx, 100, lay.bw, 410, "Selected Preset", dark)
+    lblName := g.AddText("x42 y128 w50 +0x100", "Name")
+    edtName := g.AddEdit("x96 y124 w" (lay.ir - 110 - 10 - 96) " -Multi Limit48")
+    chkOn := g.AddCheckbox("x" (lay.ir - 110) " y126 w110", "Enabled")
+    lblApps := g.AddText("x42 y156 w" lay.iw " +0x100", "Apps that activate this preset  (the first matching preset in the list wins)")
+    lbApps := g.AddListBox("x42 y178 w" (lay.ir - 120 - 10 - 42) " r4")
+    btnAdd := g.AddButton("x" (lay.ir - 120) " y178 w120 h26", "Add App " arrow)
+    btnRem := g.AddButton("x" (lay.ir - 120) " y208 w120 h26", "Remove")
+    chkFg := g.AddCheckbox("x42 y262 w" lay.iw, "Only while one of these apps is the focused window (not just open)")
+    chkNever := g.AddCheckbox("x42 y288 w" lay.iw, "Never dim, black out or hide anything while this preset is active")
+    lblCaption := g.AddText("x42 y320 w" lay.iw " +0x100", "Overrides while active  (0 = keep the normal setting)")
+    lblM1S := g.AddText("x42 y346 w" lay.lblW " +0x100", "Monitor 1 delay (s)")
+    edtM1S := g.AddEdit("x" lay.e1 " y342 w56 Number Limit4")
+    lblM1D := g.AddText("x" lay.c2x " y346 w" lay.lblW " +0x100", "Monitor 1 dim %")
+    edtM1D := g.AddEdit("x" lay.e2 " y342 w56 Number Limit3")
+    lblM2S := g.AddText("x42 y376 w" lay.lblW " +0x100", "Monitors 2+ delay (s)")
+    edtM2S := g.AddEdit("x" lay.e1 " y372 w56 Number Limit4")
+    lblM2D := g.AddText("x" lay.c2x " y376 w" lay.lblW " +0x100", "Monitors 2+ dim %")
+    edtM2D := g.AddEdit("x" lay.e2 " y372 w56 Number Limit3")
+    lblDesk := g.AddText("x42 y406 w" lay.lblW " +0x100", "Desktop icons idle (s)")
+    edtDesk := g.AddEdit("x" lay.e1 " y402 w56 Number Limit4")
+    chkTbHide := g.AddCheckbox("x" lay.c2x " y404 w" lay.colW, "Hide the taskbar while active")
+    txtSum := g.AddText("x42 y438 w" lay.iw " h36", "")
+    btnW4 := Floor((lay.iw - 18) / 4)
+    btnUp := g.AddButton("x42 y476 w" btnW4 " h26", "Move Up")
+    btnDn := g.AddButton("x" (42 + btnW4 + 6) " y476 w" btnW4 " h26", "Move Down")
+    btnPin := g.AddButton("x" (42 + 2 * (btnW4 + 6)) " y476 w" btnW4 " h26", "Activate Now")
+    btnReset := g.AddButton("x" (42 + 3 * (btnW4 + 6)) " y476 w" btnW4 " h26", "Reset Overrides")
+
+    ruleCtrls := [lblApps, lbApps, btnAdd, btnRem, chkFg, chkNever]
+    overrideCtrls := [lblM1S, edtM1S, lblM1D, edtM1D, lblM2S, edtM2S, lblM2D, edtM2D, lblDesk, edtDesk, chkTbHide, btnReset]
+    allCtrls := [lblPreset, ddl, btnNew, btnDup, btnDel, btnMore, lblName, edtName, chkOn, lblApps, lbApps, btnAdd, btnRem, chkFg, chkNever
+        , lblM1S, edtM1S, lblM1D, edtM1D, lblM2S, edtM2S, lblM2D, edtM2D, lblDesk, edtDesk, chkTbHide, btnUp, btnDn, btnPin, btnReset
+]
+    for ctlItem in allCtrls {
+        StyleControlTheme(ctlItem, dark)
+    }
+    for ctlItem in [txtActive, txtSum, lblCaption] {
+        StyleControlTheme(ctlItem, dark, true)
+    }
+
+    RegisterTip(ddl, "Presets are checked from the top of this list down; the first enabled one that matches is used. Reorder them with Move Up / Move Down.")
+    RegisterTip(btnNew, "Start from a ready-made preset (creative apps, meetings, streaming, presentations, reading) or a blank one.")
+    RegisterTip(btnMore, "Export your presets to a file, import presets from one, or open the presets file.")
+    RegisterTip(lbApps, "The preset is active while any of these programs is running (or focused, if that box is ticked). Matching is by .exe file name.")
+    RegisterTip(btnAdd, "Browse for a program, pick one that is open right now, or type its .exe name.")
+    RegisterTip(chkFg, "On: the preset only applies while one of these programs is the window you are working in. Off: it applies whenever one of them is running, even in the background.")
+    RegisterTip(chkNever, "While this preset is active nothing dims or blacks out, and the cursor, icons and taskbar are left alone.")
+    RegisterTip(edtM1S, "Idle delay for Monitor 1 in every situation except a paused video. 0 = use the normal delays.")
+    RegisterTip(edtM1D, "Dim level for Monitor 1 while this preset is active (100 = full blackout). 0 = use the normal level.")
+    RegisterTip(edtM2S, "Idle delay for Monitors 2 and up. 0 = use the normal delays.")
+    RegisterTip(edtM2D, "Dim level for Monitors 2 and up (100 = full blackout). 0 = use the normal level.")
+    RegisterTip(edtDesk, "Seconds of idle time before the cursor is hidden and desktop icons fade. 0 = use the normal delay.")
+    RegisterTip(chkTbHide, "Turns on Windows' taskbar auto-hide while this preset is active, then puts it back as it was. Ignored by 'Never dim' presets.")
+    RegisterTip(btnPin, "Switches this preset on right now, whatever is running. It stays on until you release it, disable the preset or restart OLED Engine.")
+    RegisterTip(btnReset, "Sets every override above back to 0 (use the normal settings).")
+
+    ; ---- helpers (nested functions: every variable they assign is declared local on purpose) ----
+    SelPreset() {
+        local ix := state["sel"]
+        return (ix >= 1 && ix <= Presets.Length) ? Presets[ix] : ""
+    }
+
+    SyncPresetGreyStates() {
+        local sp := SelPreset()
+        local hasSel := IsObject(sp)
+        local presetOn := hasSel && !!chkOn.Value
+        local neverOn := presetOn && !!chkNever.Value
+        SetControlsEnabled([btnDup, btnDel, lblName, edtName, chkOn], hasSel)
+        SetControlsEnabled(ruleCtrls, presetOn)
+        SetControlsEnabled(overrideCtrls, presetOn && !neverOn)
+        SetControlsEnabled([btnUp], hasSel && state["sel"] > 1)
+        SetControlsEnabled([btnDn], hasSel && state["sel"] < Presets.Length)
+        SetControlsEnabled([btnPin], presetOn)
+    }
+
+    RefreshActiveText() {
+        local ai := GetActivePresetIdx(true)
+        local msg := "Active right now: none (normal settings)"
+        local sp := SelPreset()
+        if (ai >= 1 && ai <= Presets.Length) {
+            msg := "Active right now: " Presets[ai].name (PresetIsPinned(Presets[ai]) ? "  (activated by hand)" : "")
+        } else if IsObject(sp) {
+            ; Explain why the selected preset is not active, so the line never looks stuck
+            if !sp.enabled {
+                msg .= "  -  '" sp.name "' is switched off"
+            } else if (sp.paths.Length = 0) {
+                msg .= "  -  '" sp.name "' has no apps yet (add one or use Activate Now)"
+            } else {
+                msg .= "  -  waiting for one of its apps " (sp.fgOnly ? "to be focused" : "to start")
+            }
+        }
+        if (txtActive.Text != msg) {
+            txtActive.Text := msg
+        }
+        local pinTxt := PresetIsPinned(sp) ? "Stop Activating" : "Activate Now"
+        if (btnPin.Text != pinTxt) {
+            btnPin.Text := pinTxt
+        }
+    }
+
+    RefreshSummary() {
+        local sp := SelPreset()
+        txtSum.Text := IsObject(sp) ? PresetSummaryText(sp) : "No presets yet. Click New to start from a ready-made preset, or add a blank one."
+    }
+
+    FillAppList() {
+        local sp := SelPreset()
+        local names := []
+        local nm := ""
+        lbApps.Delete()
+        if (IsObject(sp) && sp.paths.Length > 0) {
+            for nm in sp.paths {
+                names.Push(PresetExeName(nm))
+            }
+            lbApps.Add(names)
+        }
+    }
+
+    LoadSel() {
+        local sp
+        state["busy"] := true
+        try {
+            state["sel"] := (Presets.Length > 0) ? ddl.Value : 0
+            sp := SelPreset()
+            if IsObject(sp) {
+                edtName.Value := sp.name
+                chkOn.Value := sp.enabled ? 1 : 0
+                chkFg.Value := sp.fgOnly ? 1 : 0
+                chkNever.Value := sp.neverDim ? 1 : 0
+                chkTbHide.Value := sp.tbHide ? 1 : 0
+                edtM1S.Value := sp.m1Sec
+                edtM1D.Value := sp.m1Dim
+                edtM2S.Value := sp.m2Sec
+                edtM2D.Value := sp.m2Dim
+                edtDesk.Value := sp.deskSec
+            } else {
+                edtName.Value := ""
+                chkOn.Value := 0
+                chkFg.Value := 0
+                chkNever.Value := 0
+                chkTbHide.Value := 0
+                edtM1S.Value := ""
+                edtM1D.Value := ""
+                edtM2S.Value := ""
+                edtM2D.Value := ""
+                edtDesk.Value := ""
+            }
+            FillAppList()
+        } finally {
+            state["busy"] := false
+        }
+        SyncPresetGreyStates()
+        RefreshActiveText()
+        RefreshSummary()
+    }
+
+    RebuildDdl(pick) {
+        local names := []
+        local pn
+        ddl.Delete()
+        for pn in Presets {
+            names.Push(pn.name != "" ? pn.name : "(unnamed)")
+        }
+        if (names.Length > 0) {
+            ddl.Add(names)
+            ddl.Choose(Max(1, Min(names.Length, pick)))
+        }
+    }
+
+    FillDdl(pick) {
+        RebuildDdl(pick)
+        LoadSel()
+    }
+
+    SaveSoon() {
+        InvalidatePresetCache()
+        SetTimer(SavePresetsToIni, -500)
+    }
+
+    ReadEditors(*) {
+        local pe
+        if (state["busy"]) {
+            return
+        }
+        pe := SelPreset()
+        if !IsObject(pe) {
+            return
+        }
+        pe.name := Trim(edtName.Value)
+        pe.enabled := !!chkOn.Value
+        pe.fgOnly := !!chkFg.Value
+        pe.neverDim := !!chkNever.Value
+        pe.tbHide := !!chkTbHide.Value
+        pe.m1Sec := PresetInt(edtM1S.Value)
+        pe.m1Dim := PresetInt(edtM1D.Value, 100)
+        pe.m2Sec := PresetInt(edtM2S.Value)
+        pe.m2Dim := PresetInt(edtM2D.Value, 100)
+        pe.deskSec := PresetInt(edtDesk.Value)
+        SyncPresetGreyStates()
+        SaveSoon()
+        RefreshActiveText()
+        RefreshSummary()
+    }
+
+    ; When a box loses focus, show what was really stored (blank -> 0, 5000 -> 3600, name made unique)
+    NormalizeNumbers(*) {
+        local sp := SelPreset()
+        if !IsObject(sp) {
+            return
+        }
+        state["busy"] := true
+        edtM1S.Value := sp.m1Sec
+        edtM1D.Value := sp.m1Dim
+        edtM2S.Value := sp.m2Sec
+        edtM2D.Value := sp.m2Dim
+        edtDesk.Value := sp.deskSec
+        state["busy"] := false
+    }
+
+    FinalizeName(*) {
+        local sp := SelPreset()
+        local nm
+        if !IsObject(sp) {
+            return
+        }
+        nm := Trim(edtName.Value)
+        if (nm = "") {
+            nm := "Preset " state["sel"]
+        }
+        nm := PresetUniqueName(nm, sp)
+        if (nm != sp.name || nm != edtName.Value) {
+            sp.name := nm
+            state["busy"] := true
+            edtName.Value := nm
+            state["busy"] := false
+            SetTimer(SavePresetsToIni, -500)
+        }
+        RebuildDdl(state["sel"])
+        RefreshSummary()
+    }
+
+    AddNewPreset(tplObj) {
+        local np
+        if (Presets.Length >= PresetMax()) {
+            g.Opt("+OwnDialogs")
+            MsgBox("You can have up to " PresetMax() " presets. Delete one you no longer need first.", "Presets", "Icon!")
+            return
+        }
+        np := ClonePresetObj(tplObj)
+        PresetSanitize(np, Presets.Length + 1)
+        np.name := PresetUniqueName(np.name = "" ? ("Preset " (Presets.Length + 1)) : np.name)
+        Presets.Push(np)
+        SaveSoon()
+        FillDdl(Presets.Length)
+        try edtName.Focus()
+    }
+
+    MakeTemplateAdder(tplObj) {
+        return (*) => AddNewPreset(tplObj)
+    }
+
+    OnNew(*) {
+        local m := Menu()
+        local tpl
+        m.Add("Blank preset", (*) => AddNewPreset(NewPresetObj("Preset " (Presets.Length + 1))))
+        m.Add()
+        for tpl in PresetTemplates() {
+            m.Add(tpl.label, MakeTemplateAdder(tpl))
+        }
+        m.Show()
+    }
+
+    OnDuplicate(*) {
+        local sp := SelPreset()
+        local cp
+        if !IsObject(sp) {
+            return
+        }
+        if (Presets.Length >= PresetMax()) {
+            g.Opt("+OwnDialogs")
+            MsgBox("You can have up to " PresetMax() " presets. Delete one you no longer need first.", "Presets", "Icon!")
+            return
+        }
+        cp := ClonePresetObj(sp)
+        cp.name := PresetUniqueName(sp.name " (copy)")
+        Presets.InsertAt(state["sel"] + 1, cp)
+        SaveSoon()
+        FillDdl(state["sel"] + 1)
+    }
+
+    OnDelete(*) {
+        global presetPinned
+        local ix := state["sel"]
+        local sp := SelPreset()
+        local ans
+        if !IsObject(sp) {
+            return
+        }
+        g.Opt("+OwnDialogs")
+        ans := MsgBox("Delete the preset '" sp.name "'?`n`nThis cannot be undone.", "Delete preset", "YesNo Icon! Default2")
+        if (ans != "Yes") {
+            return
+        }
+        if PresetIsPinned(sp) {
+            presetPinned := ""
+            InvalidatePresetCache()
+        }
+        Presets.RemoveAt(ix)
+        SaveSoon()
+        FillDdl(Min(ix, Presets.Length))
+    }
+
+    MovePreset(dir) {
+        local ix := state["sel"]
+        local sp := SelPreset()
+        local target := ix + dir
+        if (!IsObject(sp) || target < 1 || target > Presets.Length) {
+            return
+        }
+        Presets.RemoveAt(ix)
+        Presets.InsertAt(target, sp)
+        SaveSoon()
+        FillDdl(target)
+    }
+
+    OnPin(*) {
+        global presetPinned
+        local sp := SelPreset()
+        if (!IsObject(sp) || !sp.enabled) {
+            return
+        }
+        presetPinned := PresetIsPinned(sp) ? "" : sp
+        InvalidatePresetCache()
+        RefreshActiveText()
+    }
+
+    OnResetOverrides(*) {
+        local sp := SelPreset()
+        if !IsObject(sp) {
+            return
+        }
+        sp.m1Sec := 0
+        sp.m1Dim := 0
+        sp.m2Sec := 0
+        sp.m2Dim := 0
+        sp.deskSec := 0
+        sp.tbHide := false
+        state["busy"] := true
+        chkTbHide.Value := 0
+        state["busy"] := false
+        NormalizeNumbers()
+        SaveSoon()
+        RefreshActiveText()
+        RefreshSummary()
+    }
+
+    ; ---- apps ----
+    AddExeNames(names) {
+        local sp := SelPreset()
+        local nm, ex
+        local added := 0
+        local dups := 0
+        local bad := []
+        if !IsObject(sp) {
+            return
+        }
+        for nm in names {
+            ex := PresetNormalizeExe(nm)
+            if (ex = "") {
+                if (Trim(nm) != "") {
+                    bad.Push(Trim(nm))
+                }
+                continue
+            }
+            if PresetHasExe(sp, ex) {
+                dups += 1
+                continue
+            }
+            if (sp.paths.Length >= 40) {
+                break
+            }
+            sp.paths.Push(ex)
+            added += 1
+        }
+        FillAppList()
+        SaveSoon()
+        RefreshSummary()
+        RefreshActiveText()
+        if (bad.Length > 0) {
+            g.Opt("+OwnDialogs")
+            MsgBox("These don't look like program names and were skipped:`n`n" JoinArray(bad, "`n"), "Add App", "Icon!")
+        }
+    }
+
+    OnAddBrowse(*) {
+        local picked
+        if !IsObject(SelPreset()) {
+            return
+        }
+        g.Opt("+OwnDialogs")
+        picked := FileSelect(3, , "Pick the app's .exe", "Programs (*.exe)")
+        if (picked != "") {
+            AddExeNames([PresetExeName(picked)])
+        }
+    }
+
+    OnAddRunning(*) {
+        local sp := SelPreset()
+        local picked
+        if !IsObject(sp) {
+            return
+        }
+        picked := PresetPickRunningApps(g, dark, sp)
+        if (picked.Length > 0) {
+            AddExeNames(picked)
+        }
+    }
+
+    OnAddByName(*) {
+        local ib
+        if !IsObject(SelPreset()) {
+            return
+        }
+        g.Opt("+OwnDialogs")
+        ib := InputBox("Type the program's .exe file name, for example  Code.exe  or  vlc.exe`nSeparate several names with commas.", "Add by .exe name", "w400 h150")
+        if (ib.Result != "OK") {
+            return
+        }
+        AddExeNames(StrSplit(ib.Value, [",", ";", "|", "`n"], " `t`r"))
+    }
+
+    OnAddMenu(*) {
+        local m := Menu()
+        m.Add("Browse for a program (.exe)...", (*) => OnAddBrowse())
+        m.Add("Pick from running programs...", (*) => OnAddRunning())
+        m.Add("Type an .exe name...", (*) => OnAddByName())
+        m.Show()
+    }
+
+    OnRemoveApp(*) {
+        local sp := SelPreset()
+        local row := lbApps.Value
+        if (!IsObject(sp) || row < 1 || row > sp.paths.Length) {
+            return
+        }
+        sp.paths.RemoveAt(row)
+        FillAppList()
+        if (sp.paths.Length > 0) {
+            lbApps.Choose(Min(row, sp.paths.Length))
+        }
+        SaveSoon()
+        RefreshSummary()
+        RefreshActiveText()
+    }
+
+    ; ---- export / import ----
+    OnExport(*) {
+        local dest, f
+        if (Presets.Length = 0) {
+            g.Opt("+OwnDialogs")
+            MsgBox("There are no presets to export yet.", "Export presets", "Iconi")
+            return
+        }
+        g.Opt("+OwnDialogs")
+        dest := FileSelect("S16", A_Desktop "\OLED Engine presets.ini", "Export presets", "Preset files (*.ini)")
+        if (dest = "") {
+            return
+        }
+        if !RegExMatch(dest, "i)\.ini$") {
+            dest .= ".ini"
+        }
+        try {
+            f := FileOpen(dest, "w", "UTF-8")
+            f.Write(PresetsToIniText(Presets, false))
+            f.Close()
+            MsgBox("Exported " Presets.Length " preset(s) to:`n" dest, "Export presets", "Iconi")
+        } catch as err {
+            MsgBox("That file could not be written:`n" err.Message, "Export presets", "Icon!")
+        }
+    }
+
+    OnImport(*) {
+        local picked, text, list, ip, added
+        g.Opt("+OwnDialogs")
+        picked := FileSelect(1, A_Desktop, "Import presets", "Preset files (*.ini)")
+        if (picked = "") {
+            return
+        }
+        text := ""
+        try {
+            text := FileRead(picked, "UTF-8")
+        } catch as err {
+            MsgBox("That file could not be read:`n" err.Message, "Import presets", "Icon!")
+            return
+        }
+        list := ParsePresetsText(text)
+        if (list.Length = 0) {
+            MsgBox("No presets were found in that file.", "Import presets", "Icon!")
+            return
+        }
+        added := 0
+        for ip in list {
+            if (Presets.Length >= PresetMax()) {
+                break
+            }
+            PresetSanitize(ip, Presets.Length + 1)
+            ip.name := PresetUniqueName(ip.name)
+            Presets.Push(ip)
+            added += 1
+        }
+        SaveSoon()
+        FillDdl(Max(1, Presets.Length - added + 1))
+        MsgBox("Imported " added " preset(s)." (added < list.Length ? "`n`nThe limit of " PresetMax() " presets was reached, so the rest were skipped." : ""), "Import presets", "Iconi")
+    }
+
+    OnShowFile(*) {
+        global PresetsIniPath
+        try {
+            if FileExist(PresetsIniPath) {
+                Run('explorer.exe /select,"' PresetsIniPath '"')
+            } else {
+                Run('explorer.exe "' A_ScriptDir '"')
+            }
+        }
+    }
+
+    OnMore(*) {
+        local m := Menu()
+        m.Add("Export presets to a file...", (*) => OnExport())
+        m.Add("Import presets from a file...", (*) => OnImport())
+        m.Add()
+        m.Add("Show the presets file", (*) => OnShowFile())
+        m.Show()
+    }
+
+    ; Keeps the "Active right now" line live while this tab is on screen.
+    ; A hiccup in one tick is ignored; the timer only stops when the Settings window is really gone.
+    LiveTick() {
+        local live := false
+        try {
+            if !DllCall("IsWindow", "Ptr", gHwnd, "Int") {
+                SetTimer(LiveTick, 0)
+                return
+            }
+            if (tabIdx > 0 && IsObject(SettingsTabsCtrl)) {
+                live := (SettingsTabsCtrl.Value = tabIdx)
+            } else {
+                live := DllCall("IsWindowVisible", "Ptr", txtActive.Hwnd, "Int")
+            }
+            if (live && !state["busy"] && DllCall("IsWindowVisible", "Ptr", gHwnd, "Int")) {
+                RefreshActiveText()
+            }
+        }
+    }
+
+    ddl.OnEvent("Change", (*) => LoadSel())
+    btnNew.OnEvent("Click", OnNew)
+    btnDup.OnEvent("Click", OnDuplicate)
+    btnDel.OnEvent("Click", OnDelete)
+    btnMore.OnEvent("Click", OnMore)
+    btnAdd.OnEvent("Click", OnAddMenu)
+    btnRem.OnEvent("Click", OnRemoveApp)
+    btnUp.OnEvent("Click", (*) => MovePreset(-1))
+    btnDn.OnEvent("Click", (*) => MovePreset(1))
+    btnPin.OnEvent("Click", OnPin)
+    btnReset.OnEvent("Click", OnResetOverrides)
+    for ctlItem in [edtName, edtM1S, edtM1D, edtM2S, edtM2D, edtDesk] {
+        ctlItem.OnEvent("Change", ReadEditors)
+    }
+    for ctlItem in [chkOn, chkFg, chkNever, chkTbHide] {
+        ctlItem.OnEvent("Click", ReadEditors)
+    }
+    for ctlItem in [edtM1S, edtM1D, edtM2S, edtM2D, edtDesk] {
+        ctlItem.OnEvent("LoseFocus", NormalizeNumbers)
+    }
+    edtName.OnEvent("LoseFocus", FinalizeName)
+
+    FillDdl(1)
+    SetTimer(LiveTick, 1000)
+}
+
+; ---- moved here from OLED_Engine.ahk (tray UI) ----
+RefreshTrayPresetsMenu() {
+    global TrayPresetsMenu, Presets, presetPinned
+    TrayPresetsMenu.Delete()
+
+    if (!IsObject(Presets) || Presets.Length = 0) {
+        TrayPresetsMenu.Add("No presets yet (create them in Settings)", (*) => OpenSettingsGui())
+        TrayPresetsMenu.Disable("No presets yet (create them in Settings)")
+        return
+    }
+
+    activeIdx := 0
+    try activeIdx := GetActivePresetIdx(true)
+
+    autoLbl := "Automatic (follow running apps)"
+    TrayPresetsMenu.Add(autoLbl, TrayPresetAutomatic)
+    if !IsObject(presetPinned) {
+        TrayPresetsMenu.Check(autoLbl)
+    }
+    TrayPresetsMenu.Add()
+
+    for i, p in Presets {
+        lbl := StrReplace(p.name, "&", "&&")
+        if (lbl = "") {
+            lbl := "Preset " i
+        }
+        TrayPresetsMenu.Add(lbl, TrayPresetPick.Bind(p))
+        if (i = activeIdx) {
+            TrayPresetsMenu.Check(lbl)
+        }
+        if !p.enabled {
+            TrayPresetsMenu.Disable(lbl)
+        }
+    }
+}
+
+TrayPresetPick(p, *) {
+    global presetPinned
+    if (!IsObject(p) || !p.enabled) {
+        return
+    }
+    ; Same as the Pin button in Settings: picking a preset switches to it, picking the active manual one releases it
+    presetPinned := PresetIsPinned(p) ? "" : p
+    InvalidatePresetCache()
+    GetActivePresetIdx(true)
+    DebugLogEvent("Preset " (IsObject(presetPinned) ? "switched on from the tray: " p.name : "released from the tray: " p.name))
+    ResetAllIdleTimers()
+    SetupTrayMenu()
+}
+
+TrayPresetAutomatic(*) {
+    global presetPinned
+    presetPinned := ""
+    InvalidatePresetCache()
+    GetActivePresetIdx(true)
+    DebugLogEvent("Presets set back to automatic from the tray")
+    SetupTrayMenu()
 }

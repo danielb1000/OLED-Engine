@@ -1,47 +1,17 @@
 #Requires AutoHotkey v2.0
-; ==============================================================================
-; scripts\NeverDim.ahk  -  "Never dim" apps with per-app conditions for OLED Engine
-; ------------------------------------------------------------------------------
-; Keeps the engine's existing Excluded_Processes_List text, but each item may now say WHEN it counts:
-;
-;     obs64.exe            counts in every state (same as before)
-;     game.exe:F           only while it is Fullscreen
-;     zoom.exe:WBN         only while Windowed, in the Background, or Minimized / tray only
-;     old.exe:-            rule switched off (kept in the list, never blocks dimming)
-;
-; Letters:  F = Fullscreen   M = Maximized   W = Windowed   B = In the background   N = Minimized / tray only
-;
-; How a window is judged (only when an app with a limited rule is running, once per second):
-;   - minimized, or the app has no window            -> N
-;   - another window covers more than half of it     -> B  (this is how "the one in front wins": the app in front
-;                                                          gets its size state, the one behind it counts as B)
-;   - covers its whole monitor                       -> F  (also borderless-fullscreen games and fullscreen video)
-;   - maximized                                      -> M
-;   - anything else that is open and visible         -> W
-; With several windows of one app, its front-most window decides. Dimming stays off while ANY listed app matches.
-; Click-through overlays (NVIDIA / Steam / Game Bar style), tool windows and the shell are ignored.
-;
-; This file only defines a class. The engine calls NeverDim.Parse() / NeverDim.Evaluate() / NeverDim.Open().
-; [share-never-dim] Evaluate() also treats an app that is sharing the screen as a Never Dim app (see CheckShare).
-; ==============================================================================
 class NeverDim {
-    static ALL        := 31                ; F + M + W + B + N
-    static Rules      := Map()             ; lowercase exe -> state mask (live rules used for dimming)
-    static Why        := ""                ; last match, e.g. "obs64.exe (Windowed)" - shown in Live Status
-    static ExeCache   := Map()             ; process id -> lowercase exe name
+    static ALL        := 31
+    static Rules      := Map()
+    static Why        := ""
+    static ExeCache   := Map()
     static ExeCacheTick := 0
 
-    ; ---- dialog runtime ---------------------------------------------------------
     static Dlg   := ""
     static Ui    := 0
     static Draft := []
     static Edt   := ""
-    static AllItems := []                  ; every entry offered by the picker (the filter box narrows what the combo shows)
+    static AllItems := []
 
-    ; ==========================================================================
-    ; Parsing
-    ; ==========================================================================
-    ; Text -> [{exe, mask}, ...] (duplicates merged). Pure function, does not touch the live rules.
     static ParseItems(text) {
         items := []
         index := Map()
@@ -80,7 +50,6 @@ class NeverDim {
         return items
     }
 
-    ; Loads the live rules and returns the plain exe names (what the engine's Excluded_Processes array always held).
     static Parse(text) {
         rules := Map()
         names := []
@@ -118,24 +87,13 @@ class NeverDim {
         return out
     }
 
-    ; ==========================================================================
-    ; Evaluation (called by the engine's IsExcludedProcessRunning, cached there for 1 s)
-    ; ==========================================================================
-    ; ==========================================================================
-    ; [share-never-dim] Screen share / live stream detection
-    ; Windows records which app is capturing the screen (the record behind the capture indicator). An app that is
-    ; capturing RIGHT NOW has LastUsedTimeStop = 0. This covers Discord Go Live, Teams, Zoom, OBS and any other app that
-    ; uses Windows screen capture, so no list of names is needed. The reason shows in Live Status and the tray tooltip.
-    ; ==========================================================================
-    ; [share-gpu] Second signal, for apps that do not use Windows' capture record (Root and many Electron / browser based apps):
-    ; any process that is using the GPU's video ENCODE engine is sharing, streaming, recording or on a video call. Read from
-    ; the "GPU Engine" performance counters (Windows 10 1709+), sampled every 2 s, result held for 8 s so it cannot flicker.
-    static PdhState   := 0                 ; 0 not started, 1 ready, -1 not available on this PC
+    static PdhState   := 0
     static PdhQuery   := 0
     static PdhCounter := 0
     static PdhTick    := 0
     static GpuUntil   := 0
     static GpuWhy     := ""
+    static GpuExe     := ""
 
     static CheckGpuEncode() {
         now := A_TickCount
@@ -160,7 +118,7 @@ class NeverDim {
             DllCall("pdh\PdhCloseQuery", "Ptr", q)
             return false
         }
-        DllCall("pdh\PdhCollectQueryData", "Ptr", q, "UInt")      ; first sample: the percentages need two
+        DllCall("pdh\PdhCollectQueryData", "Ptr", q, "UInt")
         this.PdhQuery := q
         this.PdhCounter := c
         this.PdhState := 1
@@ -176,7 +134,7 @@ class NeverDim {
         DllCall("pdh\PdhCollectQueryData", "Ptr", this.PdhQuery, "UInt")
         size := 0, count := 0
         rc := DllCall("pdh\PdhGetFormattedCounterArrayW", "Ptr", this.PdhCounter, "UInt", 0x200, "UInt*", &size, "UInt*", &count, "Ptr", 0, "UInt")
-        if (rc != 0x800007D2 || size = 0) {                      ; PDH_MORE_DATA = "tell me how big the buffer must be"
+        if (rc != 0x800007D2 || size = 0) {
             return
         }
         buf := Buffer(size, 0)
@@ -186,7 +144,7 @@ class NeverDim {
         }
         own := DllCall("GetCurrentProcessId", "UInt")
         Loop count {
-            off := (A_Index - 1) * 24                              ; item = name pointer, status, double value (24 bytes on 32 and 64 bit)
+            off := (A_Index - 1) * 24
             if (NumGet(buf, off + 16, "Double") <= 0) {
                 continue
             }
@@ -200,46 +158,58 @@ class NeverDim {
             if (pid = own || exe = "" || skip.Has(StrLower(exe))) {
                 continue
             }
+            this.GpuExe := StrLower(exe)
             this.GpuWhy := RegExReplace(exe, "i)\.exe$") " (sharing / streaming)"
             this.GpuUntil := now + 8000
             return
         }
     }
 
-    ; [share-fullscreen] Call / share apps (Share_Fullscreen_Apps in the main script): the moment one of them is FULLSCREEN
-    ; (covers its whole monitor, not hidden behind another window) the screens stay awake. A call app only goes fullscreen
-    ; to show a screen share / stream, and this needs no capture record, so it works for Root, Discord, Teams, Zoom ...
-    static CheckCallFullscreen() {
-        global Share_Fullscreen_Apps
-        static parsedFrom := "", names := []
-        if (Share_Fullscreen_Apps = "") {
+    static DiscordApps := Map("discord.exe", true, "discordptb.exe", true, "discordcanary.exe", true)
+
+    static QueryDiscordDisplayRequest() {
+        if (VerCompare(A_OSVersion, "10.0.14393") < 0) {
             return false
         }
-        if (parsedFrom != Share_Fullscreen_Apps) {
-            parsedFrom := Share_Fullscreen_Apps
-            names := []
-            for part in StrSplit(Share_Fullscreen_Apps, ",") {
-                part := StrLower(Trim(part))
-                if (part != "") {
-                    names.Push(part)
-                }
+        static requests := Buffer(16384, 0)
+        Loop {
+            status := DllCall("powrprof\PowerInformationWithPrivileges", "Int", 45, "Ptr", 0, "UInt", 0, "Ptr", requests.Ptr, "UInt", requests.Size, "UInt")
+            if (status = 0) {
+                break
             }
-        }
-        running := this.AllProcessNames()                      ; one process snapshot, not one per name
-        need := Map()
-        for nm in names {
-            if running.Has(nm) {
-                need[nm] := true
+            if (status = 0xC0000023 && requests.Size < 1048576) {
+                requests := Buffer(requests.Size * 2, 0)
+                continue
             }
+            throw Error("GetPowerRequestList returned " Format("0x{:08X}", status))
         }
-        if (need.Count = 0) {
-            return false
+        return this.HasDiscordDisplayRequest(requests)
+    }
+
+    static HasDiscordDisplayRequest(requests) {
+        wordSize := A_Is64bitOS ? 8 : 4
+        wordType := A_Is64bitOS ? "UInt64" : "UInt"
+        diagOffset := A_Is64bitOS ? 32 : 28
+        if (requests.Size < wordSize) {
+            throw Error("Truncated power request list")
         }
-        states := this.WalkWindows(need)                       ; state 1 = covers the whole monitor and is not covered by another window
-        for nm in need {
-            if (states.Has(nm) && states[nm] = 1) {
-                this.Why := RegExReplace(running[nm], "i)\.exe$") " (fullscreen)"
-                this.LogShare()
+        count := NumGet(requests, 0, wordType)
+        if (count < 0 || count > requests.Size // wordSize - 1) {
+            throw Error("Invalid power request count")
+        }
+        Loop count {
+            offset := NumGet(requests, A_Index * wordSize, wordType)
+            if (offset < (count + 1) * wordSize || offset > requests.Size - diagOffset - 5 * wordSize) {
+                throw Error("Invalid power request offset")
+            }
+            if (!(NumGet(requests, offset, "UInt") & 1) || !NumGet(requests, offset + 4, "UInt")
+                || NumGet(requests, offset + diagOffset + wordSize, "UInt") != 1) {
+                continue
+            }
+            pid := NumGet(requests, offset + diagOffset + 3 * wordSize, "UInt")
+            exe := ""
+            try exe := StrLower(ProcessGetName(pid))
+            if this.DiscordApps.Has(exe) {
                 return true
             }
         }
@@ -247,55 +217,92 @@ class NeverDim {
     }
 
     static Evaluate() {
-        global Never_Dim_On_Share
-        if this.EvaluateList() {
-            return true
-        }
-        if (Never_Dim_On_Share && (this.CheckCallFullscreen() || this.CheckShare())) {
-            return true
-        }
-        return false
+        return this.EvaluateList()
     }
 
-    static CheckShare() {
+    static GetActiveShareExes() {
+        global Never_Dim_On_Share, Share_Fullscreen_Apps
+        static cache := Map(), lastTick := 0
+        if !Never_Dim_On_Share {
+            return Map()
+        }
+        if (A_TickCount - lastTick < 500) {
+            return cache
+        }
+        lastTick := A_TickCount
+        active := Map()
+
+        if (Share_Fullscreen_Apps != "") {
+            running := this.AllProcessNames()
+            need := Map()
+            for part in StrSplit(Share_Fullscreen_Apps, ",") {
+                nm := StrLower(Trim(part))
+                if (nm != "" && running.Has(nm)) {
+                    need[nm] := true
+                }
+            }
+            if (need.Count > 0) {
+                states := this.WalkWindows(need)
+                for nm in need {
+                    if (states.Has(nm) && states[nm] = 1) {
+                        active[nm] := RegExReplace(running[nm], "i)\.exe$") " (fullscreen)"
+                    }
+                }
+               hasDiscordNeed := false
+                for exe in this.DiscordApps {
+                    if need.Has(exe) {
+                        hasDiscordNeed := true
+                        break
+                    }
+                }
+                if hasDiscordNeed {
+                    try {
+                        if this.QueryDiscordDisplayRequest() {
+                            for exe in this.DiscordApps {
+                                if need.Has(exe) {
+                                    active[exe] := "Discord (live stream)"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         static base := "HKCU\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\"
         static caps := ["graphicsCaptureProgrammatic", "graphicsCaptureWithoutBorder"]
         nowFt  := DateDiff(A_NowUTC, "16010101000000", "Seconds") * 10000000
-        bootFt := nowFt - A_TickCount * 10000                  ; entries older than this boot are leftovers, not a live share
+        bootFt := nowFt - A_TickCount * 10000
         for cap in caps {
             root := base cap
             try {
                 Loop Reg, root, "K" {
                     name := A_LoopRegName
-                    if (name = "NonPackaged") {                ; desktop apps: key name is the exe path with # instead of \
+                    if (name = "NonPackaged") {
                         npRoot := root "\NonPackaged"
                         Loop Reg, npRoot, "K" {
                             exePath := A_LoopRegName
                             exe := SubStr(exePath, InStr(exePath, "#", , -1) + 1)
                             if (ProcessExist(exe) && this.CaptureActive(npRoot "\" exePath, bootFt)) {
-                                this.Why := RegExReplace(exe, "i)\.exe$") " (screen share)"
-                                this.LogShare()
-                                return true
+                                active[StrLower(exe)] := RegExReplace(exe, "i)\.exe$") " (screen share)"
                             }
                         }
-                    } else if this.CaptureActive(root "\" name, bootFt) {   ; Store apps (new Teams, ...): key name is the package family
-                        this.Why := StrSplit(name, "_")[1] " (screen share)"
-                        this.LogShare()
-                        return true
+                    } else if this.CaptureActive(root "\" name, bootFt) {
+                        pkg := StrLower(StrSplit(name, "_")[1])
+                        active[pkg] := StrSplit(name, "_")[1] " (screen share)"
                     }
                 }
             }
         }
-        if this.CheckGpuEncode() {                                 ; [share-gpu] no capture record: look for a video encoder in use
-            this.Why := this.GpuWhy
-            this.LogShare()
-            return true
+
+        if (this.CheckGpuEncode() && this.GpuExe != "") {
+            active[this.GpuExe] := this.GpuWhy
         }
-        return false
+
+        cache := active
+        return active
     }
 
-    ; key = full "HKCU\..." path. The two values are 64-bit numbers, which RegRead can't be trusted with, so they are read through
-    ; RegGetValueW directly (HKEY_CURRENT_USER sign-extended = -2147483647; flags 0x40 REG_QWORD | 0x10 REG_DWORD).
     static CaptureActive(key, bootFt) {
         sub   := SubStr(key, 6)
         stop  := this.ReadNum(sub, "LastUsedTimeStop")
@@ -313,7 +320,6 @@ class NeverDim {
         return (rc = 0) ? NumGet(buf, 0, "Int64") : ""
     }
 
-    ; One debug-log line each time the detected sharing app changes (only written when Debug Log is on)
     static LogShare() {
         static last := ""
         if (this.Why != last) {
@@ -322,17 +328,15 @@ class NeverDim {
         }
     }
 
-    ; Called by Apply / Save & Close with the checkbox value: applied and saved
     static SetShare(on) {
         global Never_Dim_On_Share, lastExcludedCheckTick, IniPath, ConfigDir
         Never_Dim_On_Share := !!on
         lastExcludedCheckTick := 0
-        try DirCreate(ConfigDir)                  ; the config folder may not exist yet: without it the save below silently fails and the box re-ticks itself on restart
+        try DirCreate(ConfigDir)
         try IniWrite(on ? 1 : 0, IniPath, "NeverDim", "OnShare")
         try DebugLogEvent("Never dim during screen share: " (on ? "on" : "off"), "DEBUG")
     }
 
-    ; The list of apps from Settings (the original evaluation)
     static EvaluateList() {
         this.Why := ""
         need := Map()
@@ -342,7 +346,7 @@ class NeverDim {
             }
             if (mask = this.ALL) {
                 this.Why := key " (running)"
-                return true                         ; plain "never dim while running": no window check needed
+                return true
             }
             need[key] := true
         }
@@ -351,7 +355,7 @@ class NeverDim {
         }
         states := this.WalkWindows(need)
         for key in need {
-            st := states.Has(key) ? states[key] : 16      ; running but no usable window = minimized / tray only
+            st := states.Has(key) ? states[key] : 16
             if (this.Rules[key] & st) {
                 this.Why := key " (" this.StateName(st) ")"
                 return true
@@ -360,10 +364,9 @@ class NeverDim {
         return false
     }
 
-    ; One pass over the windows from front to back. Returns Map(exe -> state bit) for the apps in `need`.
     static WalkWindows(need) {
         states := Map()
-        aboves := []                               ; rectangles of the real windows seen so far (they are in front of the rest)
+        aboves := []
         rc := Buffer(16, 0)
         mi := Buffer(40, 0)
         h := DllCall("GetTopWindow", "Ptr", 0, "Ptr")
@@ -372,13 +375,13 @@ class NeverDim {
                 break
             }
             cur := h
-            h := DllCall("GetWindow", "Ptr", cur, "UInt", 2, "Ptr")      ; GW_HWNDNEXT
+            h := DllCall("GetWindow", "Ptr", cur, "UInt", 2, "Ptr")
             pid := 0
             if !this.IsAppWindow(cur, &pid) {
                 continue
             }
             if DllCall("IsIconic", "Ptr", cur, "Int") {
-                continue                                                   ; minimized windows cover nothing
+                continue
             }
             if !DllCall("GetWindowRect", "Ptr", cur, "Ptr", rc.Ptr) {
                 continue
@@ -389,7 +392,6 @@ class NeverDim {
             }
             exe := this.ExeOf(cur, pid)
             if (exe != "" && need.Has(exe) && !states.Has(exe)) {
-                ; mostly covered by a window that is in front of it?
                 area := (wr - wl) * (wb - wt)
                 covered := false
                 for a in aboves {
@@ -410,14 +412,11 @@ class NeverDim {
                     spans := (wl <= ml + 1 && wt <= mt + 1 && wr >= mr - 1 && wb >= mb - 1)
                     zoomed := DllCall("IsZoomed", "Ptr", cur, "Int")
                     caption := ((DllCall("GetWindowLongW", "Ptr", cur, "Int", -16, "UInt") & 0xC00000) = 0xC00000)
-                    ; [maximized-vs-fullscreen] A frameless app (Discord, Teams, Root ...) has no title bar, so maximized used to look
-                    ; fullscreen whenever the taskbar auto-hides (work area = whole monitor). Chromium / Electron un-maximize a window
-                    ; before going fullscreen, so a still-maximized window on a monitor with no taskbar strip is maximized, not fullscreen.
                     workFull := (NumGet(mi, 20, "Int") <= ml + 1 && NumGet(mi, 24, "Int") <= mt + 1 && NumGet(mi, 28, "Int") >= mr - 1 && NumGet(mi, 32, "Int") >= mb - 1)
                     if (zoomed && (caption || workFull)) {
-                        st := 2                                            ; maximized (with a title bar, or frameless with the taskbar hidden)
+                        st := 2
                     } else if spans {
-                        st := 1                                            ; covers the whole monitor
+                        st := 1
                     } else if zoomed {
                         st := 2
                     } else {
@@ -436,8 +435,6 @@ class NeverDim {
         return states
     }
 
-    ; True for a real application window: visible, not cloaked, not a tool / click-through / no-activate overlay,
-    ; not the shell (taskbar, desktop, flyouts) and not one of our own windows.
     static IsAppWindow(h, &pid) {
         static skip := Map("Progman", 1, "WorkerW", 1, "Shell_TrayWnd", 1, "Shell_SecondaryTrayWnd", 1,
             "Windows.UI.Core.CoreWindow", 1, "XamlExplorerHostIslandWindow", 1, "TopLevelWindowForOverflowXamlIsland", 1,
@@ -450,7 +447,7 @@ class NeverDim {
         }
         ex := DllCall("GetWindowLongW", "Ptr", h, "Int", -20, "UInt")
         if (((ex & 0x80) && !(ex & 0x40000)) || (ex & 0x08000000) || (ex & 0x20)) {
-            return false                  ; tool window (without app-window flag), no-activate overlay, click-through overlay
+            return false
         }
         cloaked := 0
         DllCall("dwmapi\DwmGetWindowAttribute", "Ptr", h, "UInt", 14, "UInt*", &cloaked, "UInt", 4)
@@ -470,7 +467,7 @@ class NeverDim {
     }
 
     static ExeOf(h, pid) {
-        if (A_TickCount - this.ExeCacheTick > 60000) {      ; process ids get reused: forget the names now and then
+        if (A_TickCount - this.ExeCacheTick > 60000) {
             this.ExeCache := Map()
             this.ExeCacheTick := A_TickCount
         }
@@ -483,10 +480,6 @@ class NeverDim {
         return name
     }
 
-    ; ==========================================================================
-    ; Running-app lists for the picker
-    ; ==========================================================================
-    ; Apps that currently have a titled window, front-most first: [{exe, title}, ...]
     static ListWindowApps() {
         apps := []
         seen := Map()
@@ -516,10 +509,9 @@ class NeverDim {
         return apps
     }
 
-    ; Every running process name (lowercase -> original case), through a toolhelp snapshot.
     static AllProcessNames() {
         names := Map()
-        snap := DllCall("CreateToolhelp32Snapshot", "UInt", 0x2, "UInt", 0, "Ptr")     ; TH32CS_SNAPPROCESS
+        snap := DllCall("CreateToolhelp32Snapshot", "UInt", 0x2, "UInt", 0, "Ptr")
         if (!snap || snap = -1) {
             return names
         }
@@ -547,7 +539,6 @@ class NeverDim {
         return noise.Has(key)
     }
 
-    ; Strings for the picker's combo box: "obs64.exe | OBS 30.0.2 ..." (apps with windows first, then background processes).
     static BuildItems(includeBackground) {
         items := []
         seen := Map()
@@ -571,9 +562,6 @@ class NeverDim {
         return items
     }
 
-    ; ==========================================================================
-    ; Picker dialog (opened from the "Never Dim Apps" box on the General tab)
-    ; ==========================================================================
     static Open(edt) {
         global UI_Dark_Mode, SettingsGui, ThemeSurfaceRgb
         if IsObject(this.Dlg) {
@@ -601,7 +589,7 @@ class NeverDim {
         ui.btnRef := g.AddButton("x378 y67 w90 h26", "Refresh")
         ui.btnAdd := g.AddButton("x474 y67 w130 h26 Default", "Add to list")
         ui.flt := g.AddEdit("x16 y100 w356 r1")
-        try DllCall("SendMessageW", "Ptr", ui.flt.Hwnd, "UInt", 0x1501, "Ptr", 0, "Str", "Filter apps or .exe names...", "Ptr")    ; EM_SETCUEBANNER: faint hint, hidden while the box has focus
+        try DllCall("SendMessageW", "Ptr", ui.flt.Hwnd, "UInt", 0x1501, "Ptr", 0, "Str", "Filter apps or .exe names...", "Ptr")
         ui.chkBg := g.AddCheckbox("x378 y103 w226", "Include background processes")
         for c in [ui.cmb, ui.btnRef, ui.btnAdd, ui.flt, ui.chkBg] {
             StyleControlTheme(c, dark)
@@ -665,7 +653,7 @@ class NeverDim {
         this.Ui := ui
         this.FillList(1)
         if IsObject(SettingsGui) {
-            try SettingsGui.Opt("+Disabled")          ; behaves like a modal dialog; re-enabled in CloseDlg
+            try SettingsGui.Opt("+Disabled")
         }
         g.Show("w620 h656 Center")
     }
@@ -687,7 +675,6 @@ class NeverDim {
         this.OnSelect()
     }
 
-    ; Selected row changed: show its states in the checkboxes (all greyed out when nothing is selected).
     static OnSelect() {
         ui := this.Ui
         if !IsObject(ui) {
@@ -707,7 +694,6 @@ class NeverDim {
         }
     }
 
-    ; A state checkbox was clicked: store it for the selected app and update the list text.
     static OnToggle() {
         ui := this.Ui
         if !IsObject(ui) {
@@ -750,7 +736,6 @@ class NeverDim {
         this.ApplyFilter()
     }
 
-    ; Fills the combo with the entries that contain every word typed in the search box (blank box = everything).
     static ApplyFilter() {
         ui := this.Ui
         if !IsObject(ui) {
@@ -774,12 +759,11 @@ class NeverDim {
         if (shown.Length >= 1) {
             ui.cmb.Add(shown)
             if (query != "") {
-                try ui.cmb.Choose(1)                ; first match is ready for "Add to list" / Enter
+                try ui.cmb.Choose(1)
             }
         }
     }
 
-    ; "obs64.exe | OBS 30.0" (picked) or "obs64" (typed) -> adds the app with every state ticked.
     static AddFromCombo() {
         ui := this.Ui
         if !IsObject(ui) {
@@ -820,7 +804,7 @@ class NeverDim {
         }
         this.FillList(last)
         try ui.cmb.Choose(0)
-        DllCall("SendMessageW", "Ptr", ui.cmb.Hwnd, "UInt", 0xC, "Ptr", 0, "Str", "")    ; clear the combo's text
+        DllCall("SendMessageW", "Ptr", ui.cmb.Hwnd, "UInt", 0xC, "Ptr", 0, "Str", "")
     }
 
     static RemoveSelected() {
@@ -836,7 +820,6 @@ class NeverDim {
         this.FillList(row)
     }
 
-    ; OK: write the list back into the General tab's text box (saved with Apply / Save & Close like every other setting).
     static Accept() {
         parts := []
         for it in this.Draft {

@@ -4,10 +4,10 @@
 ; Part of OLED Engine. Included by OLED_Engine.ahk (see its "FEATURE MODULES" block);
 ; do not run this file on its own. The code below was moved out of OLED_Engine.ahk unchanged.
 ;
-; Functions (14 + GameDebugLog watcher):
+; Functions (15 + GameDebugLog watcher):
 ;   PushRingLog, OpenErrorLogFile, OnScriptRuntimeError, PrependToLogFile, GetEffectiveDebugLogPath,
 ;   OpenDebugLogFile, DebugLogEvent, OnOff, FriendlyCtx, MonListText, LogPrimaryDim, LogPrimaryWake,
-;   ShowHideDiagnostics
+;   ShowHideDiagnostics, BrowseDebugLogPath (the "..." button next to the debug log path in the Stats tab)
 ; ==============================================================================
 
 PushRingLog(msg, level := "INFO") {
@@ -334,5 +334,15 @@ GameDebugLogTick() {
         }
     } else if (inGame && missTicks >= 10) {
         inGame := false
+    }
+}
+
+; Moved out of OLED_Engine.ahk unchanged: the Stats tab's "browse for the debug log file" button.
+BrowseDebugLogPath(edtPathCtrl) {
+    curPath := GetEffectiveDebugLogPath(edtPathCtrl.Value)
+    selected := FileSelect("S24", curPath, "Select Debug Log File", "Log Files (*.log; *.txt)")
+    if (selected != "") {
+        edtPathCtrl.Value := selected
+        MarkSettingsDirty()
     }
 }

@@ -1065,7 +1065,7 @@ class PanelZones {
         ; [zone-flash] Owned by the app window: Windows then keeps the overlay directly above its app in the same step in which it raises
         ; the app, so activating the app (click, title bar) can no longer un-dim the zone for a frame. Office apps (they mishandled mouse
         ; input with an owned overlay) and elevated apps (refuse the owner change) keep the separate overlay kept in place by _KeepAbove.
-        if !RegExMatch(z.exe, "i)^(winword|excel|powerpnt|outlook|onenote|msaccess|visio|mspub)\.exe$") {
+        if !RegExMatch(z.exe, "i)^(winword|excel|powerpnt|outlook|onenote|msaccess|visio|mspub|devenv|unity)\.exe$") {
             DllCall("SetWindowLongPtr", "Ptr", ov.Hwnd, "Int", -8, "Ptr", hwnd, "Ptr")    ; GWLP_HWNDPARENT = owner
         }
         ; safety check: the overlay must be click-through (WS_EX_TRANSPARENT) or selecting text under a zone would not work

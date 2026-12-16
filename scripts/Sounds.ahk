@@ -7,6 +7,7 @@
 ; Functions (9):
 ;   GetSoundVolumePercent, GetSoundGainFactor, GetSoundChoices, NormalizeSoundName, BuildSoftTones,
 ;   ScaleWavBufferGain, PlaySoundByName, NotifyDimEvent, NotifyWakeEvent
+; Settings-window UI moved here from OLED_Engine.ahk (unchanged): AddSoundRow, SetSoundSelections
 ; ==============================================================================
 
 GetSoundVolumePercent(step := "") {
@@ -189,4 +190,39 @@ NotifyWakeEvent() {
         lastTick := A_TickCount
         PlaySoundByName(Wake_Sound_Name)
     }
+}
+
+; ------------------------------------------------------------------------------
+; Moved out of OLED_Engine.ahk unchanged: settings-window code for this module
+; ------------------------------------------------------------------------------
+; One row of the Sound Alerts box: checkbox + sound picker (plays when you pick) + Play button
+AddSoundRow(g, y, label, enabled, current) {
+    global UI_Dark_Mode, SettingsLayout
+    lay := SettingsLayout
+    ddlX := lay.ix + 206
+    btnX := lay.ir - 84
+    chk := g.AddCheckbox("x42 y" (y + 4) " w" (ddlX - 42 - 6) " Checked" enabled, label)
+    ddl := g.AddDropDownList("x" ddlX " y" y " w" (btnX - 6 - ddlX), GetSoundChoices())
+    ddl.Text := NormalizeSoundName(current)
+    btn := g.AddButton("x" btnX " y" y " w84 h24", "Play")
+    for c in [chk, ddl, btn] {
+        StyleControlTheme(c, UI_Dark_Mode)
+    }
+    ddl.OnEvent("Change", (*) => (
+        PlaySoundByName(ddl.Text),
+        chk.Value := (ddl.Text != "None"),
+        chk.Redraw(),
+        MarkSettingsDirty()
+    ))
+    btn.OnEvent("Click", (*) => PlaySoundByName(ddl.Text))
+    chk.OnEvent("Click", MarkSettingsDirty)
+    RegisterTip(ddl, "Pick a sound to hear it right away. 'Windows Default' uses your normal Windows sound scheme. 'None' turns this sound off.")
+    RegisterTip(btn, "Plays the selected sound again.")
+    return { chk: chk, ddl: ddl }
+}
+
+SetSoundSelections(dimName, wakeName) {
+    global Dim_Sound_Name, Wake_Sound_Name
+    Dim_Sound_Name  := NormalizeSoundName(dimName)
+    Wake_Sound_Name := NormalizeSoundName(wakeName)
 }

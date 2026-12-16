@@ -85,6 +85,12 @@ InitGameAutomation(TargetGui, TabControl, TabName := "Automation") {
     AutoUI["TxtCountdown"] := TargetGui.AddText("x252 y+2 w272 h16 Right +0x100 +0x200 -Wrap", GetCountdownStatusText())
     GaStyle(AutoUI["TxtCountdown"], dark, true)
 
+    ; G-Sync badge: a drawn picture (the theme painting cannot recolour it). Created last so no text box covers it, and kept at the
+    ; right edge of the status row (x 436 + 88 = the old 524 right edge; the window reflow moves it with the right edge).
+    AutoUI["PicBadge"] := TargetGui.AddText("x436 y44 w88 h20 +0x100 +0xE", "")
+    GaTip(AutoUI["PicBadge"], "G-Sync state as last applied by OLED Engine. Green = ON, red = OFF, grey = not available.")
+    GaUpdateGsyncBadge(true)
+
     ; Small icon of the running trigger game, at the right end of the status line (hidden until Game Mode is active)
     AutoUI["PicGame"] := TargetGui.AddText("x502 y43 w22 h22 +0x3 Hidden", "")
     GaStatusIconGame := ""
@@ -169,7 +175,7 @@ InitGameAutomation(TargetGui, TabControl, TabName := "Automation") {
 
     ; --- Exit Grace Delay & Manual Test Buttons ---
     AutoUI["BoxTiming"] := GaSectionBox(TargetGui, 28, 464, 496, 60, "Timing && Manual Test", dark)
-    AutoUI["LblDelay"] := TargetGui.AddText("x42 y490 w128 h20 +0x100 -Wrap", "Exit Grace Delay (s)")
+    AutoUI["LblDelay"] := TargetGui.AddText("x42 y490 w128 h20 +0x100 -Wrap", "Switch Delay (s)")
     AutoUI["EdtDelay"] := TargetGui.AddEdit("x174 y486 w52 h24 Number")
     AutoUI["UdDelay"]  := TargetGui.AddUpDown("Range0-300", DraftCfg["ExitDelaySec"])
     AutoUI["EdtDelay"].OnEvent("Change", OnDelayChanged)
@@ -189,7 +195,7 @@ InitGameAutomation(TargetGui, TabControl, TabName := "Automation") {
         AutoUI["TxtAdminWarn"] := TargetGui.AddText("x28 y532 w496 h18 +0x100 -Wrap", "Tip: for G-Sync switching to work reliably, run OLED Engine as administrator.")
         GaStyle(AutoUI["TxtAdminWarn"], dark, true)
     }
-    GaTip(AutoUI["EdtDelay"], "Seconds to wait after a trigger game exits before restoring G-Sync ON and reopening apps.")
+    GaTip(AutoUI["EdtDelay"], "Seconds to wait before switching: after a trigger game opens (G-Sync OFF) and after it closes (G-Sync ON). The badge shows a countdown.")
     GaTip(AutoUI["BtnTestOff"], "Immediately enters game mode (closes selected game's apps and switches G-Sync OFF if enabled).")
     GaTip(AutoUI["BtnTestOn"], "Immediately exits game mode, restores G-Sync ON (if enabled), and reopens closed apps.")
 
@@ -417,6 +423,9 @@ GaResizeAutomation(guiW, guiH) {
 
    try {
         AutoUI["TxtStatus"].Move(252,, rightEdge - 252)
+        if AutoUI.Has("PicBadge") {
+            AutoUI["PicBadge"].Move(rightEdge - 88, 44)
+        }
         if AutoUI.Has("TxtGsyncControl") {
             AutoUI["TxtGsyncControl"].Move(252,, rightEdge - 252)
         }
@@ -656,6 +665,7 @@ GetCountdownStatusText() {
 RefreshStatusLabels() {
     global AutoUI
     static lastStatus := "", lastGsyncCtrl := "", lastCountdown := ""
+    GaUpdateGsyncBadge()
     if AutoUI.Has("TxtStatus") {
         newStatus := GetAutomationStatusText()
         if (newStatus != lastStatus) {
@@ -722,8 +732,23 @@ CheckGameAutomation() {
             PendingTriggerName := ""
             ActionDeadline := 0
         }
-        if (!IsGameModeActive) {
-            EnterGameMode(false, activeGame)
+                if (!IsGameModeActive) {
+            startDelay := Max(0, Integer(AutoCfg.Has("ExitDelaySec") ? AutoCfg["ExitDelaySec"] : 0))
+            if (startDelay <= 0) {
+                EnterGameMode(false, activeGame)
+            } else if (PendingAction != "OFF") {
+                PendingAction := "OFF"
+                PendingTriggerName := activeGame
+                ActionDeadline := A_TickCount + (startDelay * 1000)
+                RefreshStatusLabels()
+            } else if (A_TickCount >= ActionDeadline) {
+                PendingAction := ""
+                PendingTriggerName := ""
+                ActionDeadline := 0
+                EnterGameMode(false, activeGame)
+            } else {
+                RefreshStatusLabels()
+            }
         } else if (ActiveTriggerGame != activeGame) {
             ActiveTriggerGame := activeGame
             RefreshStatusLabels()
@@ -731,6 +756,11 @@ CheckGameAutomation() {
         return
     }
 
+       if (PendingAction = "OFF") {
+        PendingAction := ""
+        PendingTriggerName := ""
+        ActionDeadline := 0
+    }
     if (PendingAction != "" && ActionDeadline > 0) {
         if (A_TickCount < ActionDeadline) {
             RefreshStatusLabels()
@@ -744,14 +774,17 @@ CheckGameAutomation() {
         RefreshStatusLabels()
         if (act = "OFF") {
             EnterGameMode(false, trig != "" ? trig : "Trigger Game")
-        } else {
-            ExitGameMode(false)
+              } else {
+            ExitGameMode(IsManualTestMode)
         }
         return
     }
 
-    if (IsGameModeActive && !IsManualTestMode) {
+    if (IsGameModeActive) {
         delaySec := Max(0, Integer(AutoCfg.Has("ExitDelaySec") ? AutoCfg["ExitDelaySec"] : 0))
+        if IsManualTestMode {
+            delaySec := Max(delaySec, 5)
+        }
         if (delaySec <= 0) {
             ExitGameMode(false)
         } else {
@@ -1763,3 +1796,130 @@ GaLog(msg) {
     }
 }
 ; END OF FILE
+
+; ==============================================================================
+; G-Sync badge: a small rounded label drawn with GDI+ and shown in a picture control
+; ==============================================================================
+; "ON", "OFF" or "NA" (same source as the text label: the state OLED Engine last applied / detected)
+GaGsyncBadgeState() {
+    global LiveGsyncState, LastAppliedGsyncState, PendingAction, ActionDeadline, AutoCfg
+    if (PendingAction != "" && ActionDeadline > 0 && (!AutoCfg.Has("GsyncEnabled") || AutoCfg["GsyncEnabled"])) {
+        return PendingAction "|" Max(1, Ceil((ActionDeadline - A_TickCount) / 1000))
+    }
+    if (LiveGsyncState = "Unsupported") {
+        return "NA"
+    }
+    if (LiveGsyncState = "Enabled") {
+        return "ON"
+    }
+    if (LiveGsyncState = "Disabled") {
+        return "OFF"
+    }
+    return (LastAppliedGsyncState = "OFF") ? "OFF" : "ON"
+}
+
+; The window colour, so the rounded corners blend in (RRGGBB as a number)
+GaBadgeBgRgb(ctrl) {
+    hex := ""
+    try hex := ctrl.Gui.BackColor
+    if RegExMatch(hex, "i)^(0x)?([0-9a-f]{6})$", &m) {
+        return Integer("0x" m[2])
+    }
+    return GaIsDarkMode() ? 0x000000 : 0xF0F0F0
+}
+
+GaUpdateGsyncBadge(force := false) {
+    global AutoUI
+    static lastKey := ""
+    if !AutoUI.Has("PicBadge") {
+        return
+    }
+    pic := AutoUI["PicBadge"]
+    state := GaGsyncBadgeState()
+    bg := GaBadgeBgRgb(pic)
+    key := state "|" bg "|" A_ScreenDPI
+    if (!force && key = lastKey) {
+        return
+    }
+    hbm := GaGsyncBadgeBitmap(state, bg)
+    if !hbm {
+        return
+    }
+    lastKey := key
+    try {
+        SendMessage(0x172, 0, hbm, pic)    ; STM_SETIMAGE, IMAGE_BITMAP (the bitmaps stay owned by the cache below)
+        pic.Redraw()
+    }
+}
+
+GaGsyncBadgeBitmap(state, bgRgb) {
+    static token := 0, cache := Map()
+    key := state "|" bgRgb "|" A_ScreenDPI
+    if cache.Has(key) {
+        return cache[key]
+    }
+    if !token {
+        DllCall("LoadLibrary", "Str", "gdiplus")
+        si := Buffer(24, 0)
+        NumPut("UInt", 1, si, 0)
+        if (DllCall("gdiplus\GdiplusStartup", "Ptr*", &token, "Ptr", si, "Ptr", 0) != 0) {
+            token := 0
+            return 0
+        }
+    }
+       if InStr(state, "|") {
+        parts := StrSplit(state, "|")
+        fillCol := 0xFFFBBF24, txtCol := 0xFF1A1405, label := parts[1] " in " parts[2] "s"
+    } else if (state = "ON") {
+        fillCol := 0xFF76B900, txtCol := 0xFF0A0A0A, label := "G-SYNC ON"
+    } else if (state = "OFF") {
+        fillCol := 0xFFF28B82, txtCol := 0xFF1A0A0A, label := "G-SYNC OFF"
+    } else {
+        fillCol := 0xFF52525B, txtCol := 0xFFE4E4E7, label := "G-SYNC N/A"
+    }
+    s := A_ScreenDPI / 96
+    w := Round(88 * s)
+    h := Round(20 * s)
+    d := h - 1
+    bmp := 0, gfx := 0, path := 0, brFill := 0, brTxt := 0, fam := 0, font := 0, fmt := 0, hbm := 0
+    DllCall("gdiplus\GdipCreateBitmapFromScan0", "Int", w, "Int", h, "Int", 0, "Int", 0x26200A, "Ptr", 0, "Ptr*", &bmp)
+    if !bmp {
+        return 0
+    }
+    DllCall("gdiplus\GdipGetImageGraphicsContext", "Ptr", bmp, "Ptr*", &gfx)
+    DllCall("gdiplus\GdipSetSmoothingMode", "Ptr", gfx, "Int", 4)
+    DllCall("gdiplus\GdipSetTextRenderingHint", "Ptr", gfx, "Int", 4)
+    DllCall("gdiplus\GdipGraphicsClear", "Ptr", gfx, "UInt", 0xFF000000 | bgRgb)
+    ; pill shape: a left and a right half circle joined by straight edges
+    DllCall("gdiplus\GdipCreatePath", "Int", 0, "Ptr*", &path)
+    DllCall("gdiplus\GdipAddPathArc", "Ptr", path, "Float", 0, "Float", 0, "Float", d, "Float", d, "Float", 90, "Float", 180)
+    DllCall("gdiplus\GdipAddPathArc", "Ptr", path, "Float", w - 1 - d, "Float", 0, "Float", d, "Float", d, "Float", 270, "Float", 180)
+    DllCall("gdiplus\GdipClosePathFigure", "Ptr", path)
+    DllCall("gdiplus\GdipCreateSolidFill", "UInt", fillCol, "Ptr*", &brFill)
+    DllCall("gdiplus\GdipFillPath", "Ptr", gfx, "Ptr", brFill, "Ptr", path)
+    ; status dot + text (no wrapping, so the label can never break onto a second line)
+    DllCall("gdiplus\GdipCreateSolidFill", "UInt", txtCol, "Ptr*", &brTxt)
+    dot := 7 * s
+    DllCall("gdiplus\GdipFillEllipse", "Ptr", gfx, "Ptr", brTxt, "Float", 9 * s, "Float", (h - dot) / 2, "Float", dot, "Float", dot)
+    DllCall("gdiplus\GdipCreateFontFamilyFromName", "WStr", "Segoe UI", "Ptr", 0, "Ptr*", &fam)
+    DllCall("gdiplus\GdipCreateFont", "Ptr", fam, "Float", 11 * s, "Int", 1, "Int", 2, "Ptr*", &font)    ; bold, size in pixels
+    DllCall("gdiplus\GdipCreateStringFormat", "Int", 0x1000, "UShort", 0, "Ptr*", &fmt)    ; 0x1000 = no wrap
+    DllCall("gdiplus\GdipSetStringFormatAlign", "Ptr", fmt, "Int", 1)
+    DllCall("gdiplus\GdipSetStringFormatLineAlign", "Ptr", fmt, "Int", 1)
+    rf := Buffer(16, 0)
+    NumPut("Float", 16 * s, "Float", 0, "Float", w - 18 * s, "Float", h, rf)
+    DllCall("gdiplus\GdipDrawString", "Ptr", gfx, "WStr", label, "Int", -1, "Ptr", font, "Ptr", rf, "Ptr", fmt, "Ptr", brTxt)
+    DllCall("gdiplus\GdipCreateHBITMAPFromBitmap", "Ptr", bmp, "Ptr*", &hbm, "UInt", 0xFF000000 | bgRgb)
+    DllCall("gdiplus\GdipDeleteStringFormat", "Ptr", fmt)
+    DllCall("gdiplus\GdipDeleteFont", "Ptr", font)
+    DllCall("gdiplus\GdipDeleteFontFamily", "Ptr", fam)
+    DllCall("gdiplus\GdipDeleteBrush", "Ptr", brTxt)
+    DllCall("gdiplus\GdipDeleteBrush", "Ptr", brFill)
+    DllCall("gdiplus\GdipDeletePath", "Ptr", path)
+    DllCall("gdiplus\GdipDeleteGraphics", "Ptr", gfx)
+    DllCall("gdiplus\GdipDisposeImage", "Ptr", bmp)
+    if hbm {
+        cache[key] := hbm
+    }
+    return hbm
+}

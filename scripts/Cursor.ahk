@@ -75,11 +75,11 @@ HideTooltipWindows() {
 
 UpdateCursorVisibility() {
     global isManualBlackoutOn, isManualPrimaryDimOn, isAutoPrimaryDimmed, isTestingPrimaryDim, isCursorIdleHidden, areCursorsHidden, lastDisplayChangeTick
-    global isManualExtraDimOn, isAutoExtraDimmed, manualExtraMonSet, extraMonDimmedSet
+    global isManualExtraDimOn, isAutoExtraDimmed, manualExtraMonSet, extraMonDimmedSet, eyedropperCursorActive
     static busy := false
     static rcL := 0, rcT := 0, rcR := 0, rcB := 0, priIdx := 1, rcTick := 0, rcStamp := -1
     static arrowApplied := false, arrowMarkH := 0, tipTick := 0
-    if busy {
+    if (busy || eyedropperCursorActive) {
         return    ; [hide-fix-4] another timer interrupted a half-finished hide / restore: let the first call finish
     }
     busy := true
@@ -224,35 +224,41 @@ if ($dv -ne $z) {
 }
     )"
     ps1 := A_Temp "\OLEDEngine_Restore.ps1"
-    try FileDelete(ps1)
-    FileAppend(code, ps1, "UTF-8")
+    try {
+        f := FileOpen(ps1, "w", "UTF-8")
+        f.Write(code)
+        f.Close()
+    }
     Run('powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "' ps1 '" ' DllCall("GetCurrentProcessId"), , "Hide")
 }
 HideSystemCursors(force := false) {
     global areCursorsHidden, blankCursorHandles
-    Critical    ; [hide-fix-5] the guard timer must not interrupt a half-finished hide
-    Critical
-    try StartCursorWatchdog()
-    if (areCursorsHidden && !force) {
-        return
-    }
-    andMask := Buffer(128, 0xFF)
-    xorMask := Buffer(128, 0x00)
-    handles := Map()
-    for id in BlankCursorIds() {
-        hBlank := DllCall("CreateCursor", "Ptr", 0, "Int", 0, "Int", 0, "Int", 32, "Int", 32, "Ptr", andMask.Ptr, "Ptr", xorMask.Ptr, "Ptr")
-        if !hBlank {
-            continue
+    prevCrit := Critical("On")    ; [hide-fix-5] the guard timer must not interrupt a half-finished hide
+    try {
+        try StartCursorWatchdog()
+        if (areCursorsHidden && !force) {
+            return
         }
-        if DllCall("SetSystemCursor", "Ptr", hBlank, "UInt", id, "Int") {
-            handles[id] := DllCall("LoadCursor", "Ptr", 0, "Ptr", id, "Ptr")    ; [hide-fix-5] track EVERY blanked cursor
-        } else {
-            DllCall("DestroyCursor", "Ptr", hBlank)    ; id not supported on this Windows: do not leak the handle
+        andMask := Buffer(128, 0xFF)
+        xorMask := Buffer(128, 0x00)
+        handles := Map()
+        for id in BlankCursorIds() {
+            hBlank := DllCall("CreateCursor", "Ptr", 0, "Int", 0, "Int", 0, "Int", 32, "Int", 32, "Ptr", andMask.Ptr, "Ptr", xorMask.Ptr, "Ptr")
+            if !hBlank {
+                continue
+            }
+            if DllCall("SetSystemCursor", "Ptr", hBlank, "UInt", id, "Int") {
+                handles[id] := DllCall("LoadCursor", "Ptr", 0, "Ptr", id, "Ptr")    ; [hide-fix-5] track EVERY blanked cursor
+            } else {
+                DllCall("DestroyCursor", "Ptr", hBlank)    ; id not supported on this Windows: do not leak the handle
+            }
         }
+        blankCursorHandles := handles
+        areCursorsHidden := true
+        SetTimer(CursorHideGuard, 100)    ; [hide-fix-5] was 250
+    } finally {
+        Critical(prevCrit)
     }
-    blankCursorHandles := handles
-    areCursorsHidden := true
-    SetTimer(CursorHideGuard, 100)    ; [hide-fix-5] was 250
 }
 ; True while the given system cursor is still our blank one (a monochrome cursor with an all-transparent mask)
 IsSystemCursorBlank(id) {
@@ -365,4 +371,33 @@ RestoreSystemCursors() {
     SetTimer(CursorHideGuard, 0)
     DllCall("SystemParametersInfo", "UInt", 0x0057, "UInt", 0, "Ptr", 0, "UInt", 0)
     areCursorsHidden := false
+}
+
+; ---- moved here from OLED_Engine.ahk (tray UI) ----
+RefreshTrayHideMenu() {
+    global TrayHideMenu, Desktop_Hide_Enabled, Cursor_Hide_Enabled
+    TrayHideMenu.Delete()
+    TrayHideMenu.Add("Hide Cursor on Idle", ToggleCursorHideNow)
+    TrayHideMenu.Add("Hide Desktop Icons on Idle", ToggleDesktopIconsAndCursorNow)
+    if Cursor_Hide_Enabled {
+        TrayHideMenu.Check("Hide Cursor on Idle")
+    }
+    if Desktop_Hide_Enabled {
+        TrayHideMenu.Check("Hide Desktop Icons on Idle")
+    }
+}
+
+ToggleCursorHideNow(*) {
+    global Cursor_Hide_Enabled, SettingsGui, SettingsActiveTab
+    SetCursorHideEnabled(!Cursor_Hide_Enabled)   ; also puts the cursor back when switched off
+    if Cursor_Hide_Enabled {
+        ResetAllIdleTimers()
+    }
+    SaveSettingsToScript()
+    SetupTrayMenu()
+    if IsObject(SettingsGui) {
+        savedTab := SettingsActiveTab
+        CloseSettingsGui()
+        OpenSettingsGui(savedTab)
+    }
 }

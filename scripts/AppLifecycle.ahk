@@ -8,6 +8,7 @@
 ;   RegisterSessionLockHook, UnregisterSessionLockHook, OnSessionChangeMsg, HasStartupArg,
 ;   SyncStartupRegistry, IsStartupRegistryEnabled, CleanupOnExit,
 ;   [hide-tray] IsOpenSettingsHotkeyActive, ApplyHideTrayIcon, EnforceHideTrayIcon, InitHideTrayIcon, SetHideTrayIcon
+; Settings-window UI moved here from OLED_Engine.ahk (unchanged): OnRunAdminToggle
 ; ==============================================================================
 
 RegisterSessionLockHook() {
@@ -124,6 +125,7 @@ CleanupOnExit(exitReason, exitCode) {
             try DllCall("DeleteObject", "Ptr", br)
         }
     }
+    try DllCall("winmm\timeEndPeriod", "UInt", 1)
 }
 
 ; ------------------------------------------------------------------------------
@@ -162,4 +164,38 @@ SetHideTrayIcon(on) {
     global Hide_Tray_Icon
     Hide_Tray_Icon := !!on
     ApplyHideTrayIcon()    ; saved to settings.ini / the script by SettingsStore.ahk when Apply finishes
+}
+
+; ------------------------------------------------------------------------------
+; Moved out of OLED_Engine.ahk unchanged: settings-window code for this module
+; ------------------------------------------------------------------------------
+OnRunAdminToggle(ctrl, *) {
+    global Run_As_Admin, SettingsGui
+    Run_As_Admin := !!ctrl.Value
+    MarkSettingsDirty()
+    SetTimer(SavePresetsToIni, -500)
+    if (!Run_As_Admin || A_IsAdmin) {
+        return
+    }
+    ; Turned ON while not elevated: offer to restart right now so the UAC prompt appears immediately
+    if IsObject(SettingsGui) {
+        SettingsGui.Opt("+OwnDialogs")
+    }
+    ask := "Restart OLED Engine now to run as administrator?`n`nWindows will ask for permission. Changes on other tabs that you have not applied yet will be discarded, so click Apply first if you have any."
+    if (MsgBox(ask, "Run as administrator", "YesNo Icon?") != "Yes") {
+        return
+    }
+    SetTimer(SavePresetsToIni, 0)
+    SavePresetsToIni()
+    try {
+        startupFlag := HasStartupArg() ? " /startup" : ""
+        if A_IsCompiled {
+            Run('*RunAs "' A_ScriptFullPath '"' startupFlag)
+        } else {
+            Run('*RunAs "' A_AhkPath '" "' A_ScriptFullPath '"' startupFlag)
+        }
+        ExitApp()
+    } catch {
+        ; UAC prompt was declined: keep running as before (the setting stays saved for the next start)
+    }
 }

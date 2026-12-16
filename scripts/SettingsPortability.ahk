@@ -2,6 +2,7 @@
 ; ==============================================================================
 ; SettingsPortability.ahk  -  settings export / import (one portable file) and "Reset This Tab"
 ; Part of OLED Engine; do not run on its own.
+; Also holds the General tab's settings backup / restore (GetSettingsBackupDirs, OpenSettingsFolder, BackupSettingsNow, RestoreSettingsBackup).
 ; ==============================================================================
 
 ; Only these files are exported / imported (stats history is deliberately not included)
@@ -271,4 +272,106 @@ ResetAutomationTab() {
     AutoUI["UdDelay"].Value := 6
     UpdateAutomationControlsState()
     MarkAutomationDirty()
+}
+
+; ==============================================================================
+; SETTINGS BACKUP (General tab): open the config folder, back up, restore
+; ==============================================================================
+GetSettingsBackupDirs() {
+    global ConfigDir
+    return [["config", ConfigDir]]
+}
+
+OpenSettingsFolder() {
+    global IniPath
+    SplitPath(IniPath, , &iniDir)
+    if !DirExist(iniDir) {
+        try DirCreate(iniDir)
+    }
+    try Run('explorer.exe "' iniDir '"')
+}
+
+; Copies the script (it stores most settings inside itself) and every .ini into backups\Backup <date time>.
+; Returns the new backup folder, or "" if it failed.
+BackupSettingsNow(quiet := false, tag := "") {
+    root := A_ScriptDir "\backups"
+    dest := root "\Backup " FormatTime(, "yyyy-MM-dd HHmmss") tag
+    count := 0
+    try {
+        DirCreate(dest)
+        if (!A_IsCompiled && FileExist(A_ScriptFullPath)) {
+            FileCopy(A_ScriptFullPath, dest "\" A_ScriptName, 1)
+            count += 1
+        }
+        for spec in GetSettingsBackupDirs() {
+            if !DirExist(spec[2]) {
+                continue
+            }
+            DirCreate(dest "\" spec[1])
+            Loop Files, spec[2] "\*.ini" {
+                FileCopy(A_LoopFilePath, dest "\" spec[1] "\" A_LoopFileName, 1)
+                count += 1
+            }
+        }
+    } catch as err {
+        MsgBox("Backup failed:`n" err.Message, "Settings Backup", "Icon!")
+        return ""
+    }
+    if !quiet {
+        MsgBox("Backed up " count " file(s) to:`n" dest, "Settings Backup", "Iconi")
+    }
+    return dest
+}
+
+RestoreSettingsBackup() {
+    global ConfigDir
+    root := A_ScriptDir "\backups"
+    try DirCreate(root)
+    picked := DirSelect("*" root, 0, "Pick a backup folder to restore")
+    if (picked = "") {
+        return
+    }
+    picked := RTrim(picked, "\")
+    scriptSrc := picked "\" A_ScriptName
+    hasScript := (!A_IsCompiled && FileExist(scriptSrc))
+    hasIni := false
+    specs := GetSettingsBackupDirs()
+    specs.Push(["data-config", ConfigDir])   ; backups made by older versions used this folder name
+    for spec in specs {
+        if DirExist(picked "\" spec[1]) {
+            hasIni := true
+        }
+    }
+    if (!hasScript && !hasIni) {
+        MsgBox("That folder doesn't look like an OLED Engine backup.", "Restore Backup", "Icon!")
+        return
+    }
+    ask := "Restore settings from:`n" picked "`n`nThis replaces your current settings files"
+        . (hasScript ? " and the script file" : "") ", then reloads OLED Engine."
+        . "`nA safety copy of your current settings is made first."
+    if (MsgBox(ask, "Restore Backup", "YesNo Icon?") != "Yes") {
+        return
+    }
+    if (BackupSettingsNow(true, " (before restore)") = "") {
+        return
+    }
+    try {
+        for spec in specs {
+            srcDir := picked "\" spec[1]
+            if !DirExist(srcDir) {
+                continue
+            }
+            DirCreate(spec[2])
+            Loop Files, srcDir "\*.ini" {
+                FileCopy(A_LoopFilePath, spec[2] "\" A_LoopFileName, 1)
+            }
+        }
+        if hasScript {
+            FileCopy(scriptSrc, A_ScriptFullPath, 1)
+        }
+    } catch as err {
+        MsgBox("Restore failed part-way:`n" err.Message "`n`nYour previous settings were saved in the 'backups' folder (marked 'before restore').", "Restore Backup", "Icon!")
+        return
+    }
+    Reload()
 }

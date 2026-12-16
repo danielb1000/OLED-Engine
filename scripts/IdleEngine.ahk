@@ -64,8 +64,12 @@ IsGamepadDeliberate(&lastPackets) {
     return active
 }
 
-CheckIdleActivity() {
-    global isPeekActive
+CheckIdleActivity(resetBaseline := false) {
+    global isPeekActive, prevTimeIdle, lastMonitorHotkeyTick, MONITOR_HOTKEY_QUIET_MS
+    if resetBaseline {
+        prevTimeIdle := A_TimeIdlePhysical
+        return
+    }
     if isPeekActive {    ; [peek] the Peek key is held: nothing may wake, dim or reset a timer meanwhile (Hotkeys.ahk)
         return
     }
@@ -196,7 +200,9 @@ CheckIdleActivity() {
     prevExtraBtnsDown := extraBtnsDown
 
 curTimeIdle := A_TimeIdlePhysical
-    inputHappened := (curTimeIdle < prevTimeIdle) || mouseClicked
+    prevIdleBefore := prevTimeIdle
+    kbQuiet := (now - lastMonitorHotkeyTick) < MONITOR_HOTKEY_QUIET_MS
+    inputHappened := (!kbQuiet && (curTimeIdle < prevTimeIdle)) || mouseClicked
     prevTimeIdle := curTimeIdle
 
     if (!inputHappened && IsGamepadDeliberate(&lastGamepadPackets)) {
@@ -212,7 +218,7 @@ curTimeIdle := A_TimeIdlePhysical
     spuriousMove    := mouseMoved && !inputHappened && displaySettling
     activity        := inputHappened || (mouseMoved && !spuriousMove)
     if activity {
-        DebugLogEvent("RESET primary timer: input=" inputHappened " physIdle=" A_TimeIdlePhysical " (prev=" prevTimeIdle ") click=" mouseClicked " move=" (mouseMoved && !spuriousMove) " pos=" curX "," curY " (was " lastMouseX "," lastMouseY ")")
+        DebugLogEvent("RESET primary timer: input=" inputHappened " physIdle=" A_TimeIdlePhysical " (prev=" prevIdleBefore ") click=" mouseClicked " move=" (mouseMoved && !spuriousMove) " pos=" curX "," curY " (was " lastMouseX "," lastMouseY ")")
     }
 
     ; Cursor-hide timer: only a real mouse move (more than 2 px from where it last counted) or a click keeps the cursor on screen.
@@ -254,6 +260,12 @@ ProcessManualExtraWake(now, hasCursorPos, curX, curY, activeExtraMon, mouseClick
             blkSnap := GetForegroundWindowSnapshot()
             blkCtx  := GetAllMonitorContexts(blkSnap)
             for blkMon, _ in GetMoviePlayingMonitorsCached() {    ; a playing video keeps its own monitor awake, same as the normal path
+for strMon, _ in GetLiveStreamMonitors() {
+                if (strMon != MonitorGetPrimary()) {
+                    lastExtraActiveTick := now
+                    extraMonLastActiveTick[strMon] := now
+                }
+            }
                 if (blkMon != MonitorGetPrimary() && !(blkCtx.Has(blkMon) && blkCtx[blkMon].ctx = "movie_paused")) {
                     lastExtraActiveTick := now
                     extraMonLastActiveTick[blkMon] := now
@@ -364,9 +376,17 @@ ProcessManualExtraWake(now, hasCursorPos, curX, curY, activeExtraMon, mouseClick
     movieMons := GetMoviePlayingMonitorsCached()
     priIdx := MonitorGetPrimary()
 
-    if (priCtx = "movie_playing" || (movieMons.Has(priIdx) && priCtx != "movie_paused")) {
+    streamMons := GetLiveStreamMonitors()
+    if (priCtx = "movie_playing" || priCtx = "live_stream" || streamMons.Has(priIdx) || (movieMons.Has(priIdx) && priCtx != "movie_paused")) {
         lastPrimaryActiveTick     := now
-        ; [video-icon-fix] a playing video no longer holds the desktop icons visible (it kept resetting their idle timer every tick)
+    }
+    for strMon, _ in streamMons {
+        if (strMon = priIdx) {
+            lastPrimaryActiveTick := now
+        } else {
+            lastExtraActiveTick := now
+            extraMonLastActiveTick[strMon] := now
+        }
     }
     for monIdx, _ in movieMons {
         ; A monitor whose own window is a PAUSED video must not be kept awake by a stale "playing" reading
@@ -420,7 +440,7 @@ ProcessManualExtraWake(now, hasCursorPos, curX, curY, activeExtraMon, mouseClick
             ; a stale timer, or a display / HDR transition alone must not wake (or bounce) Monitor 1.
             postDimSettling := (now - primaryAutoDimTick) < PRIMARY_POSTDIM_MS
             realWake        := (lastPrimaryRealInputTick > primaryAutoDimTick)
-            mediaWake       := (priCtx = "movie_playing")
+           mediaWake       := (priCtx = "movie_playing" || priCtx = "live_stream")
             timerWake       := (lastPrimaryActiveTick > primaryAutoDimTick) && !displaySettling
             ; Move / Click modes are handled by the 40 ms wake poll (TriggerInstantWake); only Both wakes here from any input
             inputWakeOk := (GetWakeMode(MonitorGetPrimary()) = 3) && (realWake || timerWake)
@@ -613,5 +633,112 @@ SyncCompGameDebugLog(isCompRunning) {
                 DebugLogEvent("Competitive game closed — debug logging restored")
             }
         }
+    }
+}
+
+; Moved out of OLED_Engine.ahk unchanged: SameKeySet
+SameKeySet(a, b) {
+    if (a.Count != b.Count) {
+        return false
+    }
+    for k, _ in a {
+        if !b.Has(k) {
+            return false
+        }
+    }
+    return true
+}
+
+; ---- moved here from OLED_Engine.ahk (tray UI) ----
+; "Pause Dimming" submenu: pick how long. While paused it also offers "Resume dimming now".
+RefreshTrayPauseMenu() {
+    global TrayPauseMenu, isAutomationPaused, pauseResumeAtTick
+    TrayPauseMenu.Delete()
+    if isAutomationPaused {
+        resumeLbl := "Resume dimming now"
+        if (pauseResumeAtTick > 0) {
+            resumeLbl .= "  (resumes in " Max(1, Ceil((pauseResumeAtTick - A_TickCount) / 60000)) " min)"
+        }
+        TrayPauseMenu.Add(resumeLbl, (*) => ResumeDimmingNow())
+        TrayPauseMenu.Add()
+    }
+    TrayPauseMenu.Add("5 minutes", TrayPauseFor.Bind(5))
+    TrayPauseMenu.Add("15 minutes", TrayPauseFor.Bind(15))
+    TrayPauseMenu.Add("30 minutes", TrayPauseFor.Bind(30))
+    TrayPauseMenu.Add("1 hour", TrayPauseFor.Bind(60))
+}
+
+; Pauses dimming now and resumes it by itself after the chosen minutes (picking another length while paused restarts the clock)
+TrayPauseFor(mins, *) {
+    global isAutomationPaused, pauseResumeAtTick
+    if !isAutomationPaused {
+        ToggleAutomationPause()
+    }
+    pauseResumeAtTick := A_TickCount + mins * 60000
+    SetTimer(TimedPauseExpired, -mins * 60000)
+    DebugLogEvent("Dimming paused from the tray for " mins " min")
+    UpdateTrayRefreshVisuals()
+}
+
+TimedPauseExpired() {
+    global isAutomationPaused
+    if isAutomationPaused {
+        DebugLogEvent("Timed pause ended - dimming resumed")
+        ToggleAutomationPause()
+    }
+}
+
+ResumeDimmingNow(*) {
+    global isAutomationPaused
+    if isAutomationPaused {
+        ToggleAutomationPause()
+    }
+}
+
+ToggleAutomationPause(*) {
+    global isAutomationPaused, isAutoPrimaryDimmed, isManualBlackoutOn, isManualPrimaryDimOn, isAutoExtraDimmed, manualExtraMonSet, extraMonPreDimSet, pauseResumeAtTick
+    isAutomationPaused := !isAutomationPaused
+    pauseResumeAtTick := 0    ; any timed pause is over (TrayPauseFor sets a new end time right after this)
+    SetTimer(TimedPauseExpired, 0)
+
+    if isAutomationPaused {
+        isAutoPrimaryDimmed := false
+        if (!isManualBlackoutOn && !isManualPrimaryDimOn) {
+            StartPrimaryOverlayFade(0)
+        }
+        if (isAutoExtraDimmed || extraMonPreDimSet.Count > 0) {
+            isAutoExtraDimmed := false
+            extraMonPreDimSet := Map()
+            if (manualExtraMonSet.Count = 0) {
+                StartExtraFade(0)
+            }
+        }
+        SetCursorIdleHidden(false)
+        SetDesktopIconsTarget(true)
+        UpdateCursorVisibility()
+    } else {
+        ResetAllIdleTimers()
+    }
+    SetupTrayMenu()
+    UpdateTrayRefreshVisuals()
+}
+
+ToggleAutoDimMaster(*) {
+    global Primary_Auto_Enabled, SettingsGui, SettingsActiveTab
+    turnOn := !(Primary_Auto_Enabled || IsAnyExtraMonAutoEnabled())
+    Primary_Auto_Enabled := turnOn
+    priIdx := MonitorGetPrimary()
+    Loop GetDetectedMonitorCount() {
+        if (A_Index != priIdx) {
+            SetExtraMonSetting(A_Index, "Auto", turnOn)
+        }
+    }
+    ResetAllIdleTimers()
+    SaveSettingsToScript()
+    SetupTrayMenu()
+    if IsObject(SettingsGui) {
+        savedTab := SettingsActiveTab
+        CloseSettingsGui()
+        OpenSettingsGui(savedTab)
     }
 }

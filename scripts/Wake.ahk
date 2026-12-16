@@ -9,6 +9,7 @@
 ;   FastWakePoll, GetForegroundWindowPoint, TriggerInstantWake, ArmManualPrimaryWake,
 ;   ArmManualExtraMonWake, RearmManualWakeAnchors, WakeManualExtraMon, ProcessManualExtraWake,
 ;   ProcessManualPrimaryWake, IsGamepadActive, LoadXInputLibrary
+; Settings-window UI moved here from OLED_Engine.ahk (unchanged): WakeAllChecks, AddWakeAllCheckbox, SyncWakeAllChecks, AddWakeDropdown
 ; ==============================================================================
 
 ; [wheel-wake] Mouse-wheel ticks (the idle timer never saw them). The hotkeys only store a timestamp, and the ~ prefix lets the scroll
@@ -71,7 +72,8 @@ SetWakePoll(enable) {
 FastWakePoll(resetBaseline := false) {
     global isSessionLocked, areDesktopIconsHidden, lastDesktopIconActiveTick, wakeHookInitX, wakeHookInitY, MANUAL_WAKE_MOVE_PX
     global isManualExtraDimOn, manualExtraMonSet, isAutoExtraDimmed
-    global isManualBlackoutOn, isManualPrimaryDimOn, isAutoPrimaryDimmed, lastWheelTick
+    global isManualBlackoutOn, isManualPrimaryDimOn, isAutoPrimaryDimmed, lastWheelTick, primaryPreDimAlpha
+    global lastMonitorHotkeyTick, MONITOR_HOTKEY_QUIET_MS
     static primWasDim := false, seenWheelTick := 0
     static prevIdle := 0, prevL := false, prevR := false, prevX := -99999, prevY := -99999
     static rcL := 0, rcT := 0, rcR := 0, rcB := 0, rectTick := 0
@@ -135,7 +137,7 @@ FastWakePoll(resetBaseline := false) {
 
     ; [click-wake] While Monitor 1 is dimmed / blacked out the competitive-game exemption below must not apply: it skipped the click
     ; check, so in Click wake mode a click could never wake Monitor 1 while a competitive game was running (moves still did, via the idle loop).
-    primDim := isManualBlackoutOn || isManualPrimaryDimOn || isAutoPrimaryDimmed
+    primDim := isManualBlackoutOn || isManualPrimaryDimOn || isAutoPrimaryDimmed || (primaryPreDimAlpha > 0)
     if (primDim && !primWasDim) {
         ClickLatch(&dropL, &dropR)    ; start fresh: clicks made while playing must not count as a wake click
     }
@@ -194,9 +196,13 @@ FastWakePoll(resetBaseline := false) {
             CursorRevealTick(true)
             TriggerInstantWake(curX, curY, !!(lPress || rPress || wheelNow), false)
         }
-   } else if ((idleDropped && samePos) || lPress || rPress || wheelNow) {
+  } else if ((idleDropped && samePos) || lPress || rPress || wheelNow) {
         ; key press, click or wheel without the cursor moving
-        TriggerInstantWake(curX, curY, true, !(lPress || rPress || wheelNow))
+        isKbOnly := !(lPress || rPress || wheelNow)
+        if (isKbOnly && (A_TickCount - lastMonitorHotkeyTick) < MONITOR_HOTKEY_QUIET_MS) {
+            return
+        }
+        TriggerInstantWake(curX, curY, true, isKbOnly)
     }
 }
 
@@ -227,6 +233,10 @@ GetForegroundWindowPoint(&x, &y) {
 }
 
 TriggerInstantWake(evX := -99999, evY := -99999, isInput := false, isKeyboard := false) {
+    global isPeekActive
+    if isPeekActive {    ; [peek] no wake while the Peek key is held
+        return
+    }
     global isSessionLocked, isTestingPrimaryDim, isTestingExtraDim
     global isManualBlackoutOn, isManualPrimaryDimOn, isAutoPrimaryDimmed
     global isManualExtraDimOn, isAutoExtraDimmed, manualExtraMonSet, extraMonDimmedSet
@@ -356,6 +366,10 @@ if onExtraNow {
 ; [wake-all] Wakes Monitor 1 and every extra monitor at once (only when "Wake all monitors" is ticked).
 ; Manual dims still respect their short grace window so the hotkey press itself does not undo them.
 WakeAllMonitorsNow(now := 0) {
+    global isPeekActive
+    if isPeekActive {    ; [peek] no wake while the Peek key is held
+        return
+    }
     global isManualBlackoutOn, isManualPrimaryDimOn, isAutoPrimaryDimmed
     global isManualExtraDimOn, isAutoExtraDimmed, manualExtraMonSet, extraMonDimmedSet
     global manualPrimaryStartTick, manualExtraStartTick, manualExtraMonStartTick, manualExtraMonAnchorPt
@@ -636,4 +650,51 @@ LoadXInputLibrary() {
         }
     }
     return ""
+}
+
+; ------------------------------------------------------------------------------
+; Moved out of OLED_Engine.ahk unchanged: settings-window code for this module
+; ------------------------------------------------------------------------------
+; [wake-all] "Wake all monitors" checkbox, one per monitor tab. They all mirror each other: ticking one ticks / unticks the rest,
+; and Apply saves the shared value. Sits at the top right, to the right of the Wake dropdown.
+WakeAllChecks() {
+    static arr := []
+    return arr
+}
+
+AddWakeAllCheckbox(g, lay, darkMode, reset := false) {
+    arr := WakeAllChecks()
+    if reset {
+        arr.Length := 0
+    }
+    chk := g.AddCheckbox("x" (lay.bx + lay.bw - 8 - 124) " y45 w124 h23 Checked" GetWakeAllMonitors(), "All monitors")
+    StyleControlTheme(chk, darkMode)
+    RegisterTip(chk, "When ticked, moving or clicking the mouse (as set in each monitor's Wake dropdown) wakes ALL dimmed monitors, not only the one the cursor is on. This setting is shared: it is the same on every monitor tab. Takes effect with Apply.")
+    chk.OnEvent("Click", SyncWakeAllChecks)
+    arr.Push(chk)
+    return chk
+}
+
+SyncWakeAllChecks(src, *) {
+    v := src.Value
+    for c in WakeAllChecks() {
+        if (c.Hwnd != src.Hwnd) {
+            try c.Value := v
+        }
+    }
+    MarkSettingsDirty()
+}
+
+; Builds the "Wake: [Move | Click | Move + Click]" control on a monitor tab (identical on every tab)
+AddWakeDropdown(g, lay, darkMode, monIdx, monLabel) {
+    ddlW := 104
+    lblW := 44
+    ddlX := lay.bx + lay.bw - 8 - 124 - 6 - ddlW    ; [wake-all] leaves room on the right for the "All monitors" checkbox
+    lbl := g.AddText("x" (ddlX - lblW - 4) " y45 h23 w" lblW " Right +0x200 +0x100", "Wake:")
+    StyleControlTheme(lbl, darkMode)
+    ddl := g.AddDropDownList("x" ddlX " y45 w" ddlW " Choose" GetWakeMode(monIdx), ["Move", "Click", "Move + Click"])
+    StyleControlTheme(ddl, darkMode)
+    RegisterTip(ddl, "What wakes a dimmed " monLabel ": mouse movement, a left/right click, or both. Only input while the cursor is on this monitor counts.")
+    ddl.OnEvent("Change", MarkSettingsDirty)
+    return ddl
 }

@@ -50,7 +50,7 @@ GetEffectiveExtraMonTimeoutSec(monIdx, ctx := "") {
         ctx := GetMonitorContext(monIdx)
     }
     presetSec := GetPresetValue("m2Sec")
-    if (presetSec > 0) {
+    if (presetSec > 0 && ctx != "movie_paused") {
         return presetSec
     }
     useHdr := GetExtraMonSetting(monIdx, "HdrSdrMode") && GetMonitorHdrInfo(monIdx).enabled
