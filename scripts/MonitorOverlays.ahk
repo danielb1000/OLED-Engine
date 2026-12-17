@@ -276,24 +276,11 @@ FinishExtraFade() {
         }
     }
     ExtraDimmerGuis := keep
-    SyncWakeHooks()
-}
-ApplyExtraDimmerScaledAlphas(elapsedMs, fallbackDurationMs := 1) {
-    global ExtraDimmerGuis
-
-    for entry in ExtraDimmerGuis {
-        if !IsObject(entry) {
-            continue
-        }
-        dur := entry.HasProp("fadeMs") ? entry.fadeMs : fallbackDurationMs
-        p := (dur <= 0) ? 1.0 : Max(0.0, Min(1.0, elapsedMs / dur))
-        eased := p * p * (3 - 2 * p)
-        fromA := entry.HasProp("fadeFromAlpha") ? entry.fadeFromAlpha : 0
-        toA   := entry.HasProp("fadeToAlpha")   ? entry.fadeToAlpha   : 0
-        alphaNow := Round(fromA + ((toA - fromA) * eased))
-        alphaNow := Max(0, Min(255, alphaNow))
-        try WinSetTransparent(alphaNow, entry.gui.Hwnd)
+    if (keep.Length = 0) {
+        targetExtraAlpha := 0
+        currentExtraAlpha := 0
     }
+    SyncWakeHooks()
 }
 
 ; Failsafe: nothing wants a secondary dimmed for 3 s but overlays are still up -> remove them
@@ -387,6 +374,7 @@ DestroyExtraDimmerGuis() {
 ; Moved out of OLED_Engine.ahk unchanged: settings-window code for this module
 ; ------------------------------------------------------------------------------
 PreviewPrimaryDim(sdrPercent, hdrPercent, fadeMs, isHdrNow, sepHdrSdr := "") {
+    PeekEnd()    ; a held Peek must not restore an older state over this
     global isTestingPrimaryDim, OLED_HDR_SDR_Mode_Enabled
     static endFn := ""
     useSep := (sepHdrSdr = "") ? OLED_HDR_SDR_Mode_Enabled : !!sepHdrSdr
@@ -403,6 +391,7 @@ PreviewPrimaryDim(sdrPercent, hdrPercent, fadeMs, isHdrNow, sepHdrSdr := "") {
 }
 
 EndPrimaryPreview(fadeMs) {
+    PeekEnd()    ; a held Peek must not restore an older state over this
     global isTestingPrimaryDim, isManualBlackoutOn, isManualPrimaryDimOn, isAutoPrimaryDimmed
     isTestingPrimaryDim := false
     if isManualBlackoutOn {
@@ -417,6 +406,7 @@ EndPrimaryPreview(fadeMs) {
 }
 
 PreviewSingleExtraMonitor(monIdx, sdrPercent, hdrPercent, fadeMs, sepHdrSdr) {
+    PeekEnd()    ; a held Peek must not restore an older state over this
     global isTestingExtraDim
     static endFn := ""
     if (monIdx > GetDetectedMonitorCount() || monIdx = MonitorGetPrimary()) {
@@ -434,6 +424,7 @@ PreviewSingleExtraMonitor(monIdx, sdrPercent, hdrPercent, fadeMs, sepHdrSdr) {
 }
 
 EndExtraPreview(fadeMs) {
+    PeekEnd()    ; a held Peek must not restore an older state over this
     global isTestingExtraDim, isManualExtraDimOn, isAutoExtraDimmed, manualExtraMonSet
     isTestingExtraDim := false
     if (isManualExtraDimOn || isAutoExtraDimmed || manualExtraMonSet.Count > 0) {
@@ -512,36 +503,3 @@ ToggleSpecificExtraMonitor(monIdx) {
     SetupTrayMenu()
 }
 
-ToggleExtraDimNow(*) {
-    global isManualExtraDimOn, isAutoExtraDimmed, manualExtraMonSet, extraMonDimmedSet, manualExtraStartTick
-    if (GetDetectedMonitorCount() <= 1) {
-        return
-    }
-
-    if (isManualExtraDimOn || isAutoExtraDimmed || manualExtraMonSet.Count > 0) {
-        isManualExtraDimOn := false
-        isAutoExtraDimmed  := false
-        manualExtraMonSet  := Map()
-        extraMonDimmedSet  := Map()
-        StartExtraFade(0)
-        NotifyWakeEvent()
-        ResetExtraIdleTimers()
-    } else {
-        targetAlpha := GetActiveExtraDimAlpha()
-        if (targetAlpha > 0) {
-            isManualExtraDimOn := true
-            DebugLogEvent("Other monitors dimmed manually (tray)")
-            manualExtraStartTick := A_TickCount
-            priIdx := MonitorGetPrimary()
-            Loop GetDetectedMonitorCount() {
-                m := A_Index
-                if (m != priIdx) {
-                    ArmManualExtraMonWake(m)
-                }
-            }
-            StartExtraFade(targetAlpha)
-            NotifyDimEvent()
-        }
-    }
-    SetupTrayMenu()
-}

@@ -28,7 +28,7 @@ CheckLongIdle() {
     if sent {
         return
     }
-   if (PresetNeverDimActive() || IsExcludedProcessRunning() || IsCompGameRunning() || GetMoviePlayingMonitorsCached().Count > 0) {
+   if (PresetNeverDimActive() || IsExcludedProcessRunning() || IsCompGameRunning() || GetMoviePlayingMonitorsCached().Count > 0 || GetLiveStreamMonitors().Count > 0) {
         return
     }
     sent := true
@@ -93,13 +93,16 @@ LongIdleDdcPower(monIdx, turnOn) {
         if !DllCall("dxva2\GetPhysicalMonitorsFromHMONITOR", "Ptr", hMon, "UInt", cnt, "Ptr", pm, "Int") {
             return false
         }
-        Loop cnt {
-            hPhys := NumGet(pm, (A_Index - 1) * stride, "Ptr")
-            if (hPhys && DllCall("dxva2\SetVCPFeature", "Ptr", hPhys, "UChar", 0xD6, "UInt", turnOn ? 1 : 4, "Int")) {
-                ok := true
+        try {
+            Loop cnt {
+                hPhys := NumGet(pm, (A_Index - 1) * stride, "Ptr")
+                if (DllCall("dxva2\SetVCPFeature", "Ptr", hPhys, "UChar", 0xD6, "UInt", turnOn ? 1 : 4, "Int")) {
+                    ok := true
+                }
             }
+        } finally {
+            DllCall("dxva2\DestroyPhysicalMonitors", "UInt", cnt, "Ptr", pm)    ; [fix] always release the handles, even if a call above throws
         }
-        DllCall("dxva2\DestroyPhysicalMonitors", "UInt", cnt, "Ptr", pm)
     }
     return ok
 }
@@ -295,9 +298,23 @@ BuildLongIdleCareRows(g, dark, y1, y2) {
         ; A blank or 0 box (mid-typing) keeps the previous value, so it can never turn the screens off after 1 minute by accident
         ; The box holds minutes or hours (see the unit list); the stored value is always minutes
         if (v >= 1) {
-            LongIdle_Off_Min := v * (ddlUnit.Value = 2 ? 60 : 1)
+            LongIdle_Off_Min := Min(1440, v * (ddlUnit.Value = 2 ? 60 : 1))    ; never more than 24 hours
         }
-        LongIdle_Off_Monitors := LongIdleSpecFromList(ReadPicks(), monCount)
+        missing := ""
+        for part in StrSplit(LongIdle_Off_Monitors, ",", " `t") {
+            if (IsInteger(part) && part > monCount) {
+                missing .= "," part
+            }
+        }
+        if (missing = "") {
+            LongIdle_Off_Monitors := LongIdleSpecFromList(ReadPicks(), monCount)
+        } else {
+            kept := ""
+            for m in ReadPicks() {
+                kept .= "," m
+            }
+            LongIdle_Off_Monitors := LTrim(kept missing, ",")
+        }
         SetStates()
         MarkSettingsDirty()
         SetTimer(SavePresetsToIni, -500)
@@ -356,4 +373,4 @@ BuildLongIdleCareRows(g, dark, y1, y2) {
     }
     btnTest.OnEvent("Click", OnTest)
     SetStates()
-}
+}

@@ -45,7 +45,7 @@ BuildAboutTab(g, tabs, lay, aboutTabIdx, tabH) {
     btnDonate := g.AddButton("x" (lay.ix + 134) " y" (aboutY + 48) " w150 h26", "☕  Support on Ko-fi")
     StyleControlTheme(btnDonate, UI_Dark_Mode)
     RegisterTip(btnDonate, "OLED Engine is free. If it saves your screens and you want to say thanks, you can buy me a coffee on Ko-fi. Totally optional, and it opens in your browser.")
-    btnDonate.OnEvent("Click", (*) => Run(DONATE_URL))
+    btnDonate.OnEvent("Click", (*) => RunAsDesktopUser(DONATE_URL))
 
     txtAboutDesc := g.AddText("x" lay.ix " y" (aboutY + 78) " w" lay.iw " +0x100", "Multi-monitor OLED burn-in protection for Windows: per-category idle dimming and #000000 blackout, smart browser toolbar dimming, HDR/SDR profile switching, pixel refresh tracking, and game automation.")
     StyleControlTheme(txtAboutDesc, UI_Dark_Mode, true)
@@ -279,18 +279,18 @@ BuildAboutTab(g, tabs, lay, aboutTabIdx, tabH) {
     btnOpenErrLog.OnEvent("Click", (*) => OpenErrorLogFile())
     btnOpenLogsDir.OnEvent("Click", (*) => (
         DirCreate(A_ScriptDir "\logs"),
-        Run('"' A_ScriptDir '\logs"')
+        RunAsDesktopUser(A_ScriptDir "\logs")
     ))
     btnBugReport := g.AddButton("x" (lay.ir - 150) " y" crashBtnY " w150 h26", "🐞  Report a Bug")
     StyleControlTheme(btnBugReport, UI_Dark_Mode)
     aboutLater.Push(btnBugReport)
     RegisterTip(btnBugReport, "Opens the OLED Engine GitHub issues page in your browser so you can report a bug. Please include your version (v" APP_VERSION ") and your Windows build.")
-    btnBugReport.OnEvent("Click", (*) => Run(BUGREPORT_URL))
+    btnBugReport.OnEvent("Click", (*) => RunAsDesktopUser(BUGREPORT_URL))
     btnFeatureReq := g.AddButton("x" (lay.ir - 150 - 8 - 160) " y" crashBtnY " w160 h26", "💡  Submit a Feature")
     StyleControlTheme(btnFeatureReq, UI_Dark_Mode)
     aboutLater.Push(btnFeatureReq)
     RegisterTip(btnFeatureReq, "Opens the OLED Engine GitHub issues page in your browser: click New issue, then choose the feature request option to suggest an idea. Please include your version (v" APP_VERSION ").")
-    btnFeatureReq.OnEvent("Click", (*) => Run(FEATUREREQ_URL))
+    btnFeatureReq.OnEvent("Click", (*) => RunAsDesktopUser(FEATUREREQ_URL))
 
     crashBoxH := crashBtnY - aboutY + 26 + 14
     boxCrash.Move(, , , crashBoxH)
@@ -316,7 +316,7 @@ BuildAboutTab(g, tabs, lay, aboutTabIdx, tabH) {
 AddChangelogRichEdit(g, x, y, w, h, entries, dark) {
     global ThemeSurfaceRgb
     static hLib := DllCall("LoadLibrary", "Str", "Msftedit.dll", "Ptr")
-       re := g.AddCustom("ClassRICHEDIT50W x" x " y" y " w" w " h" h " +0x4 +0x40 +0x800 +0x200000 +E0x200 -Tabstop")
+       re := g.AddCustom("ClassRICHEDIT50W x" x " y" y " w" w " h" h " +0x4 +0x40 +0x800 +0x200000 +E0x200 +Tabstop")
     hwnd := re.Hwnd
     try DllCall("uxtheme\SetWindowTheme", "Ptr", hwnd, "Str", dark ? "DarkMode_Explorer" : "Explorer", "Ptr", 0)
 

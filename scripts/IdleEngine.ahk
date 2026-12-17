@@ -65,9 +65,25 @@ IsGamepadDeliberate(&lastPackets) {
 }
 
 CheckIdleActivity(resetBaseline := false) {
+    static busy := false    ; HDR switching sleeps, which lets other threads run: never start a second pass inside the first
+    if (busy && !resetBaseline)
+        return
+    wasBusy := busy
+    busy := true
+    try CheckIdleActivityCore(resetBaseline)
+    finally busy := wasBusy
+}
+
+CheckIdleActivityCore(resetBaseline) {
     global isPeekActive, prevTimeIdle, lastMonitorHotkeyTick, MONITOR_HOTKEY_QUIET_MS
+    global prevLButtonDown, prevRButtonDown, lastWheelTick
+    static seenWheelTick := 0, prevExtraBtnsDown := false
     if resetBaseline {
         prevTimeIdle := A_TimeIdlePhysical
+        seenWheelTick := lastWheelTick
+        prevLButtonDown := GetKeyState("LButton", "P")
+        prevRButtonDown := GetKeyState("RButton", "P")
+        prevExtraBtnsDown := GetKeyState("MButton", "P") || GetKeyState("XButton1", "P") || GetKeyState("XButton2", "P")
         return
     }
     if isPeekActive {    ; [peek] the Peek key is held: nothing may wake, dim or reset a timer meanwhile (Hotkeys.ahk)
@@ -96,9 +112,8 @@ CheckIdleActivity(resetBaseline := false) {
         SetTimer(CheckIdleActivity, 120)
     }
     global lastPrimaryActiveTick, lastDesktopIconActiveTick, lastExtraActiveTick
-    global wasOnExtraMonitor, prevTimeIdle, prevLButtonDown, prevRButtonDown
-    global lastMouseX, lastMouseY, lastGamepadPackets, lastWheelTick
-    static seenWheelTick := 0
+    global wasOnExtraMonitor
+    global lastMouseX, lastMouseY, lastGamepadPackets
     global Primary_Auto_Enabled, Comp_Game_Auto_SDR_Enabled, Extra_Auto_Enabled, Extra_Comp_Game_Auto_SDR, Desktop_Hide_Enabled, Desktop_Idle_Sec
     global switchedToSdrForCompGame, lastDebugStateSig
     static wasCompGameRunning := false
@@ -135,7 +150,6 @@ CheckIdleActivity(resetBaseline := false) {
 
  static extraSwitchedToSdr := Map()
     compRunningNow := IsCompGameRunning()
-    SyncCompGameDebugLog(compRunningNow)
     if (compRunningNow && !wasCompGameRunning) {
         DebugLogEvent("Competitive game detected" (Comp_Game_Auto_SDR_Enabled ? " - switching to SDR if Monitor 1 is in HDR" : ""))
         switchedToSdrForCompGame := false
@@ -186,7 +200,6 @@ CheckIdleActivity(resetBaseline := false) {
         hasCursorPos := true
     }
 
- static prevExtraBtnsDown := false
     lBtnDown := GetKeyState("LButton", "P")
     rBtnDown := GetKeyState("RButton", "P")
     extraBtnsDown := GetKeyState("MButton", "P") || GetKeyState("XButton1", "P") || GetKeyState("XButton2", "P")
@@ -218,7 +231,7 @@ curTimeIdle := A_TimeIdlePhysical
     spuriousMove    := mouseMoved && !inputHappened && displaySettling
     activity        := inputHappened || (mouseMoved && !spuriousMove)
     if activity {
-        DebugLogEvent("RESET primary timer: input=" inputHappened " physIdle=" A_TimeIdlePhysical " (prev=" prevIdleBefore ") click=" mouseClicked " move=" (mouseMoved && !spuriousMove) " pos=" curX "," curY " (was " lastMouseX "," lastMouseY ")")
+        DebugLogEvent("RESET primary timer: input=" inputHappened " physIdle=" A_TimeIdlePhysical " (prev=" prevIdleBefore ") click=" mouseClicked " move=" (mouseMoved && !spuriousMove))
     }
 
     ; Cursor-hide timer: only a real mouse move (more than 2 px from where it last counted) or a click keeps the cursor on screen.
@@ -239,7 +252,7 @@ curTimeIdle := A_TimeIdlePhysical
         if (activity && onExtraNow) {
             lastCursorInputTick := now
             lastExtraActiveTick := now
-            if (activeExtraMon >= 2) {
+            if (activeExtraMon > 0 && activeExtraMon != MonitorGetPrimary()) {
                 extraMonLastActiveTick[activeExtraMon] := now
             }
         }
@@ -259,13 +272,13 @@ ProcessManualExtraWake(now, hasCursorPos, curX, curY, activeExtraMon, mouseClick
         if (!isAutomationPaused && !IsExcludedProcessRunning()) {
             blkSnap := GetForegroundWindowSnapshot()
             blkCtx  := GetAllMonitorContexts(blkSnap)
-            for blkMon, _ in GetMoviePlayingMonitorsCached() {    ; a playing video keeps its own monitor awake, same as the normal path
-for strMon, _ in GetLiveStreamMonitors() {
+            for strMon, _ in GetLiveStreamMonitors() {
                 if (strMon != MonitorGetPrimary()) {
                     lastExtraActiveTick := now
                     extraMonLastActiveTick[strMon] := now
                 }
             }
+            for blkMon, _ in GetMoviePlayingMonitorsCached() {    ; a playing video keeps its own monitor awake, same as the normal path
                 if (blkMon != MonitorGetPrimary() && !(blkCtx.Has(blkMon) && blkCtx[blkMon].ctx = "movie_paused")) {
                     lastExtraActiveTick := now
                     extraMonLastActiveTick[blkMon] := now
@@ -293,7 +306,7 @@ for strMon, _ in GetLiveStreamMonitors() {
             if IsPointOnExtraMonitor(kbPx, kbPy) {
                 lastExtraActiveTick := now
                 kbMon := GetExtraMonitorAtPoint(kbPx, kbPy)
-                if (kbMon >= 2) {
+                if (kbMon > 0 && kbMon != MonitorGetPrimary()) {
                     extraMonLastActiveTick[kbMon] := now
                 }
             } else {
@@ -302,7 +315,7 @@ for strMon, _ in GetLiveStreamMonitors() {
             }
         } else if (onExtraNow || wasOnExtraMonitor) {
             lastExtraActiveTick := now
-                        if (activeExtraMon >= 2) {
+                        if (activeExtraMon > 0 && activeExtraMon != MonitorGetPrimary()) {
                 ; A dimmed monitor only counts input of the type its Wake dropdown allows
                 if (!extraMonDimmedSet.Has(activeExtraMon) || WakeEventAllowed(activeExtraMon, mouseClicked, mouseMoved && !spuriousMove)) {
                     extraMonLastActiveTick[activeExtraMon] := now
@@ -604,38 +617,6 @@ ResetExtraIdleTimers(now := 0) {
     }
 }
 
-SyncCompGameDebugLog(isCompRunning) {
-    global Debug_Log_Enabled, DebugLogChkCtrl
-    static wasCompGameForDebug := false
-    static disabledDebugForCompGame := false
-    if (isCompRunning && !wasCompGameForDebug) {
-        wasCompGameForDebug := true
-        disabledDebugForCompGame := false
-        if Debug_Log_Enabled {
-            DebugLogEvent("Competitive game started — disabling debug logging automatically")
-            Debug_Log_Enabled := false
-            disabledDebugForCompGame := true
-            if IsObject(DebugLogChkCtrl) {
-                try DebugLogChkCtrl.Value := 0
-            }
-            try SetupTrayMenu()
-        }
-    } else if (!isCompRunning && wasCompGameForDebug) {
-        wasCompGameForDebug := false
-        if disabledDebugForCompGame {
-            disabledDebugForCompGame := false
-            if !Debug_Log_Enabled {
-                Debug_Log_Enabled := true
-                if IsObject(DebugLogChkCtrl) {
-                    try DebugLogChkCtrl.Value := 1
-                }
-                try SetupTrayMenu()
-                DebugLogEvent("Competitive game closed — debug logging restored")
-            }
-        }
-    }
-}
-
 ; Moved out of OLED_Engine.ahk unchanged: SameKeySet
 SameKeySet(a, b) {
     if (a.Count != b.Count) {
@@ -696,6 +677,8 @@ ResumeDimmingNow(*) {
 }
 
 ToggleAutomationPause(*) {
+    PeekEnd()    ; a held Peek must not restore an older state over this
+    global extraMonDimmedSet
     global isAutomationPaused, isAutoPrimaryDimmed, isManualBlackoutOn, isManualPrimaryDimOn, isAutoExtraDimmed, manualExtraMonSet, extraMonPreDimSet, pauseResumeAtTick
     isAutomationPaused := !isAutomationPaused
     pauseResumeAtTick := 0    ; any timed pause is over (TrayPauseFor sets a new end time right after this)
@@ -708,6 +691,7 @@ ToggleAutomationPause(*) {
         }
         if (isAutoExtraDimmed || extraMonPreDimSet.Count > 0) {
             isAutoExtraDimmed := false
+            extraMonDimmedSet := Map()
             extraMonPreDimSet := Map()
             if (manualExtraMonSet.Count = 0) {
                 StartExtraFade(0)
@@ -741,4 +725,4 @@ ToggleAutoDimMaster(*) {
         CloseSettingsGui()
         OpenSettingsGui(savedTab)
     }
-}
+}

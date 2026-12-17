@@ -33,9 +33,9 @@ PresetInt(v, maxV := 3600) {
 }
 
 InvalidatePresetCache() {
-    global presetCacheTick, presetActiveIdx
+    global presetCacheTick, presetForceApply
     presetCacheTick := 0
-    presetActiveIdx := 0
+    presetForceApply := true
 }
 
 ClonePresetObj(src) {
@@ -230,6 +230,8 @@ GetPresetForegroundExe() {
             if (pid != ProcessExist()) {
                 presetFgExe := WinGetProcessName("ahk_id " hwnd)
             }
+        } else {
+            presetFgExe := ""    ; no window has focus (lock screen, desktop switch): do not keep matching the last app
         }
     }
     return presetFgExe
@@ -260,7 +262,7 @@ PresetAppRunning(p) {
 }
 
 GetActivePresetIdx(force := false) {
-    global Presets, presetActiveIdx, presetCacheTick, presetPinned
+    global Presets, presetActiveIdx, presetCacheTick, presetPinned, presetForceApply
     if (!force && (A_TickCount - presetCacheTick) < 1500) {
         return presetActiveIdx
     }
@@ -288,10 +290,14 @@ GetActivePresetIdx(force := false) {
             }
         }
     }
+    forceApply := IsSet(presetForceApply) && presetForceApply
+    presetForceApply := false
     if (found != presetActiveIdx) {
         presetActiveIdx := found
         DebugLogEvent(found ? ("Preset active: " Presets[found].name) : "No preset active - using the normal settings")
         SetTimer(PresetApplyTaskbar, -150)
+    } else if forceApply {
+        SetTimer(PresetApplyTaskbar, -150)    ; the list changed under an unchanged active index: re-apply the taskbar state
     }
     return presetActiveIdx
 }
@@ -405,7 +411,7 @@ PresetToIniText(p) {
 
 PresetsToIniText(list, withExtras := true) {
     global Taskbar_AutoHide_Enabled, LongIdle_Off_Enabled, LongIdle_Off_Min, LongIdle_Off_Monitors, Run_As_Admin
-    global Browser_Dim_Enabled, Browser_Dim_Percent, Browser_Dim_Delay_Sec, Browser_Dim_VideoOnly, Browser_Dim_FallbackH
+    global Browser_Dim_Enabled, Browser_Dim_Percent, Browser_Dim_Delay_Sec, Browser_Dim_VideoOnly, Browser_Dim_FallbackH, Browser_Dim_Fade_Ms
     out := ""
     if withExtras {
         out .= "[Extras]`n"
@@ -419,6 +425,7 @@ PresetsToIniText(list, withExtras := true) {
         out .= "BrowserDimDelay=" Browser_Dim_Delay_Sec "`n"
         out .= "BrowserDimVideoOnly=" (Browser_Dim_VideoOnly ? 1 : 0) "`n"
         out .= "BrowserDimFallbackH=" Browser_Dim_FallbackH "`n"
+        out .= "BrowserDimFadeMs=" (IsSet(Browser_Dim_Fade_Ms) ? Browser_Dim_Fade_Ms : 350) "`n"
     }
     for p in list {
         out .= PresetToIniText(p)
@@ -428,7 +435,7 @@ PresetsToIniText(list, withExtras := true) {
 
 LoadPresetsFromIni() {
     global Presets, PresetsIniPath, Taskbar_AutoHide_Enabled, LongIdle_Off_Enabled, LongIdle_Off_Min, LongIdle_Off_Monitors, Run_As_Admin
-    global Browser_Dim_Enabled, Browser_Dim_Percent, Browser_Dim_Delay_Sec, Browser_Dim_VideoOnly, Browser_Dim_FallbackH
+    global Browser_Dim_Enabled, Browser_Dim_Percent, Browser_Dim_Delay_Sec, Browser_Dim_VideoOnly, Browser_Dim_FallbackH, Browser_Dim_Fade_Ms
     Presets := []
     ; Main file first; if it is unreadable or damaged, fall back to the backup of the previous save
     for srcPath in [PresetsIniPath, PresetsIniPath ".bak"] {
@@ -471,13 +478,16 @@ LoadPresetsFromIni() {
             Browser_Dim_Percent := PresetInt(extras["BrowserDimPct"], 100)
         }
         if extras.Has("BrowserDimDelay") {
-            Browser_Dim_Delay_Sec := Max(1, PresetInt(extras["BrowserDimDelay"], 3600))
+            Browser_Dim_Delay_Sec := Max(0, PresetInt(extras["BrowserDimDelay"], 3600))
         }
         if extras.Has("BrowserDimVideoOnly") {
             Browser_Dim_VideoOnly := (extras["BrowserDimVideoOnly"] = "1")
         }
         if extras.Has("BrowserDimFallbackH") {
             Browser_Dim_FallbackH := Max(20, PresetInt(extras["BrowserDimFallbackH"], 400))
+        }
+        if extras.Has("BrowserDimFadeMs") {
+            Browser_Dim_Fade_Ms := Max(0, Min(2000, PresetInt(extras["BrowserDimFadeMs"], 350)))
         }
         for i, p in list {
             if (Presets.Length >= PresetMax()) {
@@ -1211,9 +1221,9 @@ BuildPresetsTab(g, dark, tabIdx := 0) {
         global PresetsIniPath
         try {
             if FileExist(PresetsIniPath) {
-                Run('explorer.exe /select,"' PresetsIniPath '"')
+                RunAsDesktopUser(A_WinDir "\explorer.exe", '/select,"' PresetsIniPath '"')
             } else {
-                Run('explorer.exe "' A_ScriptDir '"')
+                RunAsDesktopUser(A_WinDir "\explorer.exe", '"' A_ScriptDir '"')
             }
         }
     }

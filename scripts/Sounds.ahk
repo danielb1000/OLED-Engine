@@ -170,6 +170,7 @@ PlaySoundByName(name) {
                 return
         }
     }
+    DllCall("winmm\PlaySoundW", "Ptr", 0, "Ptr", 0, "UInt", 0)
     lastScaledBuf := ScaleWavBufferGain(cache[name], gain)
     ; SND_MEMORY | SND_ASYNC | SND_NODEFAULT - keep lastScaledBuf alive while playing asynchronously
     DllCall("winmm\PlaySoundW", "Ptr", lastScaledBuf, "Ptr", 0, "UInt", 0x7)
@@ -181,6 +182,10 @@ NotifyDimEvent() {
         lastTick := A_TickCount
         PlaySoundByName(Dim_Sound_Name)
     }
+}
+
+StopSoundPlayback() {
+    DllCall("winmm\PlaySoundW", "Ptr", 0, "Ptr", 0, "UInt", 0)
 }
 
 NotifyWakeEvent() {

@@ -18,6 +18,9 @@ SetTitleMatchMode(2)
 if (A_Args.Length < 2) {
     ExitApp()
 }
+if !IsInteger(A_Args[1]) {
+    ExitApp()
+}
 mainPid  := Integer(A_Args[1])
 mainPath := A_Args[2]
 hungCount := 0

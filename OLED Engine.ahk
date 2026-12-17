@@ -1,17 +1,56 @@
 ﻿#Requires AutoHotkey v2.0
-#SingleInstance Force
+#SingleInstance Off
+
+; --- Cursor & desktop icon watchdog mode (runs when launched by StartCursorWatchdog) ---
+if (A_Args.Length >= 2 && A_Args[1] = "--cursor-watchdog") {
+    targetPid := Integer(A_Args[2])
+    if (targetPid > 0) {
+        ProcessWaitClose(targetPid)
+        DllCall("SystemParametersInfo", "UInt", 0x0057, "UInt", 0, "Ptr", 0, "UInt", 0) ; restore cursors
+        dv := DllCall("FindWindowEx", "Ptr", DllCall("FindWindow", "Str", "Progman", "Ptr", 0, "Ptr"), "Ptr", 0, "Str", "SHELLDLL_DefView", "Ptr", 0, "Ptr")
+        w := 0
+        while (!dv) {
+            w := DllCall("FindWindowEx", "Ptr", 0, "Ptr", w, "Str", "WorkerW", "Ptr", 0, "Ptr")
+            if (!w)
+                break
+            dv := DllCall("FindWindowEx", "Ptr", w, "Ptr", 0, "Str", "SHELLDLL_DefView", "Ptr", 0, "Ptr")
+        }
+        if (dv) {
+            lv := DllCall("FindWindowEx", "Ptr", dv, "Ptr", 0, "Str", "SysListView32", "Ptr", 0, "Ptr")
+            if (lv) {
+                DllCall("SetLayeredWindowAttributes", "Ptr", lv, "UInt", 0, "UChar", 255, "UInt", 3)
+                hideIcons := RegRead("HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "HideIcons", 0)
+                if (hideIcons != 1)
+                    DllCall("ShowWindow", "Ptr", lv, "Int", 8) ; SW_SHOWNA
+            }
+        }
+    }
+    ExitApp()
+}
+
+; --- Enforce single instance for normal launches ---
+if !DllCall("CreateMutexW", "Ptr", 0, "Int", 0, "Str", "Local\OLED_Engine_SingleInstance", "Ptr") || (A_LastError = 183) {
+    ExitApp()
+}
+; Load DLLs from System32 only, so a planted DLL next to the app is never picked up. Must stay first.
+DllCall("kernel32\SetDefaultDllDirectories", "UInt", 0x00000800)
 ; Free-spin mouse wheels (e.g. Logitech Hyper-Fast) and scrolling during startup send many wheel events per second, which
 ; trips AutoHotkey's runaway-hotkey warning ("71 hotkeys have been received"). Raise the limit before any hotkeys exist.
 A_MaxHotkeysPerInterval := 100000
 A_HotkeyInterval := 1000
 ; Enable Per-Monitor v2 DPI awareness before any GUI or tray icon is created
-if !DllCall("SetProcessDpiAwarenessContext", "Ptr", -4, "Ptr") {
-DllCall("SetProcessDPIAware")
+try {
+    if !DllCall("SetProcessDpiAwarenessContext", "Ptr", -4, "Int") {
+        DllCall("SetProcessDPIAware")
+    }
 }
 ;@Ahk2Exe-SetMainIcon assets\OLED Engine.ico
 Persistent
 ListLines False
 ProcessSetPriority("BelowNormal")
+; Idle detection (A_TimeIdlePhysical) only sees keyboard input if the keyboard hook is installed. Wake.ahk always installs the
+; mouse hook, so without this line keyboard activity would be ignored whenever no hotkey happens to need the keyboard hook.
+InstallKeybdHook()
 ; Opt out of Windows power throttling (EcoQoS) and timer coalescing so the 40-120 ms timers stay on time with Settings closed
 try {
     oledThrottleCfg := Buffer(12, 0)
@@ -50,7 +89,16 @@ BrowserPreviewFadeMs := 350
 ; ##  (search this file for "@CHANGELOG" to jump here)                         ##
 ; ##############################################################################
 ; ------------------------------------------------------------------------------
-; RELEASE 1.1.0 (next)  -  APP_VERSION below still says 1.0.0 until this is released
+; RELEASE (next)  -  APP_VERSION below says 2.4.1 until this is released
+;   FIX   fixes-2: Settings fits high-DPI screens (scroll bar), popups follow DPI scaling, one debug-log watcher, full blank-cursor check,
+;         browser fallback height migration, full paths in Never Dim, UTF-16 ini files, Reset This Tab, tray drag capture loss,
+;         Max / Kick title matching, re-entrancy guards, G-Sync badge cache limit, long-idle respects live streams.   (2026-12-17)
+;   FIX   Review round (fixes-1, 2026-12-17): HDR detection (24H2 uses the active mode only; pre-24H2 no longer treats 4:2:0 as HDR), DDC/CI handles always released,
+;         PDH query closed on exit + 32-bit safe layout, tray drag below the last row, taskbar query skipped while Explorer hangs, DPI call guarded,
+;         Peek cancelled on lock / unplug / primary change (no stale dims, no half-faded alpha saved), primary-monitor change and per-monitor HDR changes rebuild Settings,
+;         import no longer lets the exit handler overwrite imported care stats, updater clean-up timer cancelled during an install, stale focus-app cleared,
+;         daily stats streak reset at midnight, sound volume clamped, manual-dim wake grace enforced, Automation draft discarded on Cancel, game never swept as a helper,
+;         status badge placement at high DPI, light-mode process picker, new trigger game auto-selected, list columns fit at >100% scaling, changelog box focusable.
 ;   NEW   Presets section in the tray menu: switch presets quickly without opening Settings.   (separate chat, date not recorded)
 ;   FIX   Secondary monitors that were dimmed / blacked out MANUALLY now wake on mouse movement.   (separate chat, date not recorded)
 ;   FIX   Cursor flashing and desktop icons not hiding during / after a blackout - see BUILD hide-fix-4 below.   (2026-11-26)
@@ -153,7 +201,7 @@ BrowserPreviewFadeMs := 350
 ; ==============================================================================
 ; [1] MONITOR 1 (PRIMARY DISPLAY) & INTERFACE
 ; ==============================================================================
-Primary_Auto_Enabled          := false        ; [true / false] Enable automatic Monitor 1 idle dim / blackout
+Primary_Auto_Enabled          := true        ; [true / false] Enable automatic Monitor 1 idle dim / blackout
 OLED_HDR_SDR_Mode_Enabled     := true        ; [true / false] true = Separate HDR & SDR profiles, false = Unified profile
 Active_HDR_Mode               := false        ; [true / false] Tracks / sets Monitor 1 HDR vs SDR display output state
 Comp_Game_Auto_SDR_Enabled    := false        ; [true / false] Switch Monitor 1 to SDR when a competitive game starts
@@ -163,14 +211,14 @@ Primary_Fade_Ms               := 757        ; [Milliseconds] Smooth fade speed f
 
 ; --- Display Care, Sounds, Theme & Debug Log ---
 UI_Dark_Mode                  := true        ; [true / false] true = Dark Mode, false = Light Mode
-Debug_Log_Enabled             := true        ; [true / false] Default OFF; write live state/context/HDR/dim telemetry to log file
+Debug_Log_Enabled             := false        ; [true / false] Default OFF; write live state/context/HDR/dim telemetry to log file
 Debug_Log_Path                := ""        ; [File path] Custom log file path (blank = logs\debug.log next to the app)
 Sound_Volume_Step             := 1        ; 0, 1, 2, 3 (4 click positions total)
 UI_Custom_Color               := ""        ; [Blank or RRGGBB hex] Custom background color for the menu / Settings UI (blank = plain Dark or Light mode)
 UI_Accent_Mode                := "custom"        ; ["windows" / "custom"] windows = follow the Windows accent color
 UI_Backdrop                   := "none"        ; ["none" / "mica" / "micaalt" / "acrylic"] Windows 11 (22H2+) window material for the menu / Settings UI. While it is on, the window background comes from the material and the custom background color is not used.
 UI_Accent_Color               := "00C4C4"        ; [RRGGBB hex] used when UI_Accent_Mode is "custom"
-OLED_Refresh_Reminder_Enabled := false        ; [true / false] Optional toggle for manual OSD pixel refresh reminders
+OLED_Refresh_Reminder_Enabled := true        ; [true / false] Optional toggle for manual OSD pixel refresh reminders
 OLED_Refresh_Reminder_Days    := 7        ; [Days] Days part of reminder interval
 OLED_Refresh_Reminder_Hours   := 0        ; [Hours] Hours part of reminder interval
 OLED_Refresh_Reminder_Minutes := 0        ; [Minutes 0-59] Minutes part of reminder interval
@@ -198,7 +246,7 @@ Primary_HDR_Paused_Sec        := 10        ; [Seconds] Monitor 1 idle delay when
 ; [2] ADDITIONAL MONITORS (PER-MONITOR DELAYS, DIM LEVELS & HDR PROFILES)
 ; ==============================================================================
 ; --- Monitor 2 ---
-Extra_Auto_Enabled            := false        ; [true / false] Enable automatic idle dim / blackout on Monitor 2
+Extra_Auto_Enabled            := true        ; [true / false] Enable automatic idle dim / blackout on Monitor 2
 Extra_HDR_SDR_Mode_Enabled    := false        ; [true / false] true = Separate HDR & SDR profiles (when HDR supported), false = Unified
 Extra_Comp_Game_Auto_SDR      := false        ; [true / false] Switch Monitor 2 to SDR when a competitive game starts
 Extra_Dim_Percent             := 73        ; [Percent 0-100] Monitor 2 SDR / Unified dim level (100 = pure #000000 blackout)
@@ -215,62 +263,62 @@ Extra_HDR_Paused_Sec          := 10        ; [Seconds] Monitor 2 HDR idle delay 
 Extra_Game_Carryover_Enabled  := true        ; [true / false] true = Monitors 2-5 use their Game delays while a game runs on ANOTHER monitor (their Live Status says so); false = every monitor only uses its own window
 
 ; --- Monitor 3 ---
-Mon3_Auto_Enabled             := false        
-Mon3_HDR_SDR_Mode_Enabled     := false        
-Mon3_Comp_Game_Auto_SDR       := false        
-Mon3_Dim_Percent              := 73        
-Mon3_HDR_Dim_Percent          := 73        
-Mon3_Fade_Ms                  := 300        
-Mon3_SDR_Desktop_Sec          := 15        
-Mon3_SDR_Normal_Sec           := 5        
-Mon3_SDR_Comp_Sec             := 5        
-Mon3_SDR_Paused_Sec           := 10        
-Mon3_HDR_Desktop_Sec          := 15        
-Mon3_HDR_Normal_Sec           := 5        
-Mon3_HDR_Comp_Sec             := 5        
-Mon3_HDR_Paused_Sec           := 10        
+Mon3_Auto_Enabled             := true
+Mon3_HDR_SDR_Mode_Enabled     := false
+Mon3_Comp_Game_Auto_SDR       := false
+Mon3_Dim_Percent              := 73
+Mon3_HDR_Dim_Percent          := 73
+Mon3_Fade_Ms                  := 300
+Mon3_SDR_Desktop_Sec          := 15
+Mon3_SDR_Normal_Sec           := 5
+Mon3_SDR_Comp_Sec             := 5
+Mon3_SDR_Paused_Sec           := 10
+Mon3_HDR_Desktop_Sec          := 15
+Mon3_HDR_Normal_Sec           := 5
+Mon3_HDR_Comp_Sec             := 5
+Mon3_HDR_Paused_Sec           := 10
 
 ; --- Monitor 4 ---
-Mon4_Auto_Enabled             := false        
-Mon4_HDR_SDR_Mode_Enabled     := false        
-Mon4_Comp_Game_Auto_SDR       := false        
-Mon4_Dim_Percent              := 73        
-Mon4_HDR_Dim_Percent          := 73        
-Mon4_Fade_Ms                  := 300        
-Mon4_SDR_Desktop_Sec          := 15        
-Mon4_SDR_Normal_Sec           := 5        
-Mon4_SDR_Comp_Sec             := 5        
-Mon4_SDR_Paused_Sec           := 10        
-Mon4_HDR_Desktop_Sec          := 15        
-Mon4_HDR_Normal_Sec           := 5        
-Mon4_HDR_Comp_Sec             := 5        
-Mon4_HDR_Paused_Sec           := 10        
+Mon4_Auto_Enabled             := true
+Mon4_HDR_SDR_Mode_Enabled     := false
+Mon4_Comp_Game_Auto_SDR       := false
+Mon4_Dim_Percent              := 73
+Mon4_HDR_Dim_Percent          := 73
+Mon4_Fade_Ms                  := 300
+Mon4_SDR_Desktop_Sec          := 15
+Mon4_SDR_Normal_Sec           := 5
+Mon4_SDR_Comp_Sec             := 5
+Mon4_SDR_Paused_Sec           := 10
+Mon4_HDR_Desktop_Sec          := 15
+Mon4_HDR_Normal_Sec           := 5
+Mon4_HDR_Comp_Sec             := 5
+Mon4_HDR_Paused_Sec           := 10
 
 ; --- Monitor 5 ---
-Mon5_Auto_Enabled             := false        
-Mon5_HDR_SDR_Mode_Enabled     := false        
-Mon5_Comp_Game_Auto_SDR       := false        
-Mon5_Dim_Percent              := 73        
-Mon5_HDR_Dim_Percent          := 73        
-Mon5_Fade_Ms                  := 300        
-Mon5_SDR_Desktop_Sec          := 15        
-Mon5_SDR_Normal_Sec           := 5        
-Mon5_SDR_Comp_Sec             := 5        
-Mon5_SDR_Paused_Sec           := 10        
-Mon5_HDR_Desktop_Sec          := 15        
-Mon5_HDR_Normal_Sec           := 5        
-Mon5_HDR_Comp_Sec             := 5        
-Mon5_HDR_Paused_Sec           := 10        
+Mon5_Auto_Enabled             := true
+Mon5_HDR_SDR_Mode_Enabled     := false
+Mon5_Comp_Game_Auto_SDR       := false
+Mon5_Dim_Percent              := 73
+Mon5_HDR_Dim_Percent          := 73
+Mon5_Fade_Ms                  := 300
+Mon5_SDR_Desktop_Sec          := 15
+Mon5_SDR_Normal_Sec           := 5
+Mon5_SDR_Comp_Sec             := 5
+Mon5_SDR_Paused_Sec           := 10
+Mon5_HDR_Desktop_Sec          := 15
+Mon5_HDR_Normal_Sec           := 5
+Mon5_HDR_Comp_Sec             := 5
+Mon5_HDR_Paused_Sec           := 10
 
 ; ==============================================================================
 ; [3] DESKTOP ICONS, CURSOR & STARTUP
 ; ==============================================================================
-Desktop_Hide_Enabled          := false        ; [true / false] Hide desktop icons on idle
-Cursor_Hide_Enabled           := false        ; [true / false] Hide the mouse cursor on idle
+Desktop_Hide_Enabled          := true        ; [true / false] Hide desktop icons on idle
+Cursor_Hide_Enabled           := true        ; [true / false] Hide the mouse cursor on idle
 Desktop_Idle_Sec              := 3        ; [Seconds] Idle delay before hiding cursor & fading desktop icons
 Icon_Fade_Ms                  := 892        ; [Milliseconds] Smooth fade speed for desktop icons (0 = instant)
-Start_With_Windows            := false        ; [true / false] Launch automatically when signing in to Windows
-Start_Minimized               := false        ; [true / false] Start silently in the system tray without opening Settings
+Start_With_Windows            := true        ; [true / false] Launch automatically when signing in to Windows
+Start_Minimized               := true        ; [true / false] Start silently in the system tray without opening Settings
 Hide_Tray_Icon                := false        ; [true / false] Hide the tray icon. Open Settings with its hotkey (default Left Ctrl+Left Alt+S) instead
 
 ; ==============================================================================
@@ -296,7 +344,7 @@ Mon5_Hotkey                   := ""        ; [AHK Hotkey] Toggle Dim / Blackout 
 Util_CursorRestore_Hotkey     := ""        ; [AHK Hotkey] Custom Restore Cursor shortcut (blank = Left Ctrl+Left Alt+C)
 Util_Diagnostics_Hotkey       := ""        ; [AHK Hotkey] Custom Diagnostic Report shortcut (blank = Left Ctrl+Left Alt+H)
 Util_DevReload_Hotkey         := ""        ; [AHK Hotkey] Custom Reload Script shortcut (blank = Left Ctrl+Left Alt+R)
-Util_Peek_Hotkey              := ""        ; [AHK Hotkey] Peek: HOLD to undim every screen, release to dim again at once (blank = off)
+Util_Peek_Hotkey              := "F10"        ; [AHK Hotkey] Peek: HOLD to undim every screen, release to dim again at once (blank = off)
 Util_ToggleAll_Hotkey         := ""        ; [AHK Hotkey] Toggle Dim / Blackout on ALL monitors with one key (blank = off)
 Util_OpenSettings_Hotkey      := ""        ; [AHK Hotkey] Custom Open Settings shortcut (blank = Left Ctrl+Left Alt+S). Works while the tray icon is hidden
 UtilityHkCtrls                := Map()
@@ -373,8 +421,8 @@ Default_Browser_Processes      := Browser_Processes.Clone()
 ; ==============================================================================
 ; 1. CONSTANTS & DERIVED RUNTIME VALUES
 ; ==============================================================================
-APP_VERSION           := "2.4.1"
-BUILD_ID              := "browser-1"   ; dev build name, keep in step with the newest @CHANGELOG entry
+APP_VERSION           := "2.4.2"
+BUILD_ID              := "fixes-2"   ; dev build name, keep in step with the newest @CHANGELOG entry
 MAX_MONITORS          := 8
 ExtraDynamicMonCfg    := Map()
 
@@ -639,7 +687,7 @@ hMenuAlertIcon                     := 0
 hMinimalMonitorIcon                := CreateMinimalistMonitorIcon(0)
 
 if hMinimalMonitorIcon {
-    try TraySetIcon("HICON:" hMinimalMonitorIcon)
+    try TraySetIcon("HICON:*" hMinimalMonitorIcon)
 }
 
 LoadOledCareState()
@@ -655,7 +703,7 @@ if DllCall("GetCursorPos", "Ptr", initPt.Ptr) {
     wasOnExtraMonitor := IsPointOnExtraMonitor(lastMouseX, lastMouseY)
 }
 
-PrimaryOverlayGui := Gui("-Caption +AlwaysOnTop +ToolWindow -DPIScale +E0x20 +E0x80000", "")
+PrimaryOverlayGui := Gui("-Caption +AlwaysOnTop +ToolWindow -DPIScale +E0x20 +E0x80000 +E0x08000000", "")
 PrimaryOverlayGui.BackColor := "000000"
 
 RegisterAllMonitorHotkeys()
@@ -665,6 +713,7 @@ OnError(OnScriptRuntimeError)
 OnMessage(0x007E, OnDisplayOrPowerChange)
 OnMessage(0x0218, OnDisplayOrPowerChange)
 OnMessage(0x02B1, OnSessionChangeMsg)
+OnMessage(DllCall("RegisterWindowMessage", "Str", "TaskbarCreated", "UInt"), OnTaskbarCreated)
 OnMessage(0x0138, OnCtlColor)           ; WM_CTLCOLORSTATIC
 OnMessage(0x0133, OnCtlColor)           ; WM_CTLCOLOREDIT
 OnMessage(0x0134, OnCtlColor)           ; WM_CTLCOLORLISTBOX
@@ -678,6 +727,9 @@ OnMessage(0x0231, OnSettingsEnterSizeMove)  ; WM_ENTERSIZEMOVE: remember the Set
 OnMessage(0x02E0, OnSettingsDpiChanged)     ; WM_DPICHANGED: the window landed on a monitor with another scale
 OnMessage(0x0047, OnSettingsPosChanged)     ; WM_WINDOWPOSCHANGED: switch the Settings window style mid-drag when it reaches another monitor
 OnMessage(0x0202, OnLeftButtonUp)
+OnMessage(0x0215, OnTrayCaptureLost)     ; WM_CAPTURECHANGED
+OnMessage(0x0115, OnSettingsVScroll)     ; WM_VSCROLL
+OnMessage(0x020A, OnSettingsWheel)       ; WM_MOUSEWHEEL
 OnMessage(0x002B, OnTabDrawItem)        ; WM_DRAWITEM (rounded pill tabs)
 OnMessage(0x001A, OnSettingChangeMsg)   ; [hide-fix-5] WM_SETTINGCHANGE (SPI_SETCURSORS from other programs)
 OnMessage(0x031A, OnSettingChangeMsg)   ; [hide-fix-5] WM_THEMECHANGED
@@ -700,6 +752,7 @@ if (Run_As_Admin && !A_IsAdmin) {
 SyncWindowsTaskbarAutoHide(PresetTaskbarTarget(), true)
 SetTimer(CheckLongIdle, 5000)
 OnExit(CleanupOnExit)
+OnExit((*) => StopCursorWatchdog())    ; after a normal cleanup the watchdog has nothing left to do
 
 InitUpdater()
 DebugLogEvent("================ OLED Engine started (build " BUILD_ID ") ================")
@@ -716,9 +769,6 @@ SetTimer(TickOledCare, 1000)
 SetTimer(TrayStateWatch, 1000)    ; [tray-state]
 SetTimer(CheckStartupOledRefreshReminder, -800)
 
-if !(Start_Minimized && HasStartupArg()) {
-    OpenSettingsGui(1)
-}
 
 ; ==============================================================================
 ; FEATURE MODULES  (scripts\*.ahk)
@@ -776,6 +826,10 @@ if !(Start_Minimized && HasStartupArg()) {
 #Include %A_ScriptDir%\scripts\Theme.ahk
 #Include %A_ScriptDir%\scripts\TrayMenuTheme.ahk
 #Include %A_ScriptDir%\scripts\SettingsPortability.ahk
+
+if !(Start_Minimized && HasStartupArg()) {
+    OpenSettingsGui(1)
+}
 
 ; ==============================================================================
 ; GUI -> SCRIPT MAP   (where to look when you want to change what a tab / tray item DOES)
@@ -1444,6 +1498,7 @@ CloseSettingsGuiFaded(*) {
         closing := false
     }
     CloseSettingsGui()
+    try DiscardAutomationDraft()    ; Cancel / X / Esc: unsaved Automation tab edits must not reappear the next time Settings opens (after Save they already match the saved config)
 }
 ; ==============================================================================
 ; 5. UNIFIED MULTI-MONITOR SETTINGS GUI
@@ -1541,9 +1596,6 @@ OpenSettingsGui(initialTab := 0) {
         global Extra_Dim_Percent, Extra_HDR_Dim_Percent, Extra_Fade_Ms
         global Extra_SDR_Desktop_Sec, Extra_SDR_Normal_Sec, Extra_SDR_Comp_Sec, Extra_SDR_Paused_Sec
         global Extra_HDR_Desktop_Sec, Extra_HDR_Normal_Sec, Extra_HDR_Comp_Sec, Extra_HDR_Paused_Sec
-        global Extra_Mon3_Dim_Percent, Extra_Mon3_HDR_Dim_Percent, Extra_Mon3_SDR_Sec, Extra_Mon3_HDR_Sec
-        global Extra_Mon4_Dim_Percent, Extra_Mon4_HDR_Dim_Percent, Extra_Mon4_SDR_Sec, Extra_Mon4_HDR_Sec
-        global Extra_Mon5_Dim_Percent, Extra_Mon5_HDR_Dim_Percent, Extra_Mon5_SDR_Sec, Extra_Mon5_HDR_Sec
         global Desktop_Hide_Enabled, Desktop_Idle_Sec, Icon_Fade_Ms, Start_With_Windows, Start_Minimized, Hide_Tray_Icon
         global Comp_Games_List, Excluded_Processes_List, TrayMenuItems, trayListViewCtrl, trayDraftRef, trayRefreshFn
         global LiveStatusRefs, SectionTitleHwnds, LiveCountdownRedMap, LiveMutedMap
@@ -1592,7 +1644,7 @@ OpenSettingsGui(initialTab := 0) {
         g.MarginY := 14
 
         priInfo := GetMonitorHoverInfo(priIdx)
-        tabNames := ["Monitor 1"]
+        tabNames := ["Monitor " MonitorGetPrimary()]
         SettingsTabTipMap := Map()
         SettingsTabDefaultBanner := Map()
         SettingsTabTipMap[1] := priInfo
@@ -1651,7 +1703,7 @@ OpenSettingsGui(initialTab := 0) {
 
         tabs := g.AddTab3("x16 y14 w660 h" tabH " -Wrap +0x2000" (UI_Flat_Tabs ? " +0x100" : ""), tabNames)
         tabItemW := Max(72, Min(110, Floor(652 / tabNames.Length)))
-        SendMessage(0x1329, 0, tabItemW | (28 << 16), tabs)   ; TCM_SETITEMSIZE
+        SendMessage(0x1329, 0, Round(tabItemW * A_ScreenDPI / 96) | (Round(28 * A_ScreenDPI / 96) << 16), tabs)   ; TCM_SETITEMSIZE (pixels, so scale by DPI)
         StyleControlTheme(tabs, UI_Dark_Mode)
         SettingsTabsCtrl := tabs
 
@@ -1815,7 +1867,7 @@ OpenSettingsGui(initialTab := 0) {
         SettingsApplyBtn := btnApply
         resetStore := TabResetStore()
         resetStore.Clear()
-        genUi := {startWin: chkStartWin, startMin: chkStartMin, share: chkShareNever, comp: edtCompGames
+        genUi := {hideTray: chkHideTray, startWin: chkStartWin, startMin: chkStartMin, share: chkShareNever, comp: edtCompGames
             , excluded: edtExcludedProcs, players: edtMediaPlayers, browsers: edtBrowsers}
         careUi := {deskHide: chkDeskHide, cursorHide: chkCursorHide, deskIdle: edtDeskIdle, remind: chkRefreshRem
             , days: edtRefreshDays, hours: edtRefreshHours, mins: edtRefreshMins, style: ddlAlertStyle
@@ -1849,7 +1901,7 @@ OpenSettingsGui(initialTab := 0) {
             CommitSettingsFromGui(
                 closeAfter,
                 chkDarkMode.Value, chkDebugLog.Value, edtDbgLogPath.Value,
-                chkPriAuto.Value, chkHdrSdr.Value, chkCompSdr.Value, QueryWindowsPrimaryHdrState(), sldPriDark.Value, sldPriHdrDark.Value, sldPriFade.Value,
+                chkPriAuto.Value, (priCtl.hdrSupported ? chkHdrSdr.Value : OLED_HDR_SDR_Mode_Enabled), (priCtl.hdrSupported ? chkCompSdr.Value : Comp_Game_Auto_SDR_Enabled), QueryWindowsPrimaryHdrState(), sldPriDark.Value, sldPriHdrDark.Value, sldPriFade.Value,
                 chkRefreshRem.Value, edtRefreshDays.Value, edtRefreshHours.Value, edtRefreshMins.Value,
                 ddlPopupMon.Value, ddlAlertStyle.Text, ddlPopupSound.Text,
                 chkDimSound.Value, chkWakeSound.Value, sldSoundVol.Value,
@@ -1873,6 +1925,7 @@ OpenSettingsGui(initialTab := 0) {
         DebugLogEvent("Settings build B: all controls built, about to show", "DEBUG")
         ; the window is shown BEFORE its live-update timers are armed, so none of them can fire in the middle of Show
         ShowWithFade(g, "AutoSize Center", 70)
+        FitSettingsToScreen(g)
         SetTimer(SyncLiveHdrIndicators, 1500)
         StartLiveStatusTimer()
         SetTimer(PollHoverTooltip, 80)
@@ -1886,6 +1939,99 @@ OpenSettingsGui(initialTab := 0) {
         isOpeningSettingsGui := false
         try ProcessSetPriority("BelowNormal")
     }
+}
+
+; ---- Settings window on small / high-DPI screens: if it is taller than the work area, shrink it and add a scroll bar ----
+SettingsScrollState() {
+    static s := {hwnd: 0, pos: 0, content: 0, page: 0}
+    return s
+}
+
+FitSettingsToScreen(g) {
+    s := SettingsScrollState()
+    s.hwnd := 0, s.pos := 0
+    hwnd := g.Hwnd
+    mi := Buffer(40, 0)
+    NumPut("UInt", 40, mi)
+    hMon := DllCall("MonitorFromWindow", "Ptr", hwnd, "UInt", 2, "Ptr")
+    if !DllCall("GetMonitorInfoW", "Ptr", hMon, "Ptr", mi)
+        return
+    workL := NumGet(mi, 20, "Int"), workT := NumGet(mi, 24, "Int"), workB := NumGet(mi, 32, "Int")
+    rc := Buffer(16, 0)
+    DllCall("GetWindowRect", "Ptr", hwnd, "Ptr", rc)
+    w := NumGet(rc, 8, "Int") - NumGet(rc, 0, "Int")
+    h := NumGet(rc, 12, "Int") - NumGet(rc, 4, "Int")
+    if (h <= workB - workT)
+        return
+    DllCall("GetClientRect", "Ptr", hwnd, "Ptr", rc)
+    s.content := NumGet(rc, 12, "Int")
+    g.Opt("+0x200000")    ; WS_VSCROLL
+    w += DllCall("GetSystemMetrics", "Int", 2)
+    x := Max(workL, workL + (NumGet(mi, 28, "Int") - workL - w) // 2)
+    DllCall("SetWindowPos", "Ptr", hwnd, "Ptr", 0, "Int", x, "Int", workT, "Int", w, "Int", workB - workT, "UInt", 0x34)
+    DllCall("GetClientRect", "Ptr", hwnd, "Ptr", rc)
+    s.page := NumGet(rc, 12, "Int")
+    s.hwnd := hwnd
+    SettingsScrollTo(0)
+}
+
+SettingsScrollTo(newPos) {
+    global SettingsGui
+    s := SettingsScrollState()
+    if (!s.hwnd || !IsObject(SettingsGui))
+        return
+    newPos := Max(0, Min(s.content - s.page, newPos))
+    delta := s.pos - newPos
+    s.pos := newPos
+    if delta {
+        pt := Buffer(8, 0)
+        rc := Buffer(16, 0)
+        for ctl in SettingsGui {
+            DllCall("GetWindowRect", "Ptr", ctl.Hwnd, "Ptr", rc)
+            NumPut("Int", NumGet(rc, 0, "Int"), "Int", NumGet(rc, 4, "Int"), pt)
+            DllCall("ScreenToClient", "Ptr", s.hwnd, "Ptr", pt)
+            DllCall("SetWindowPos", "Ptr", ctl.Hwnd, "Ptr", 0, "Int", NumGet(pt, 0, "Int"), "Int", NumGet(pt, 4, "Int") + delta, "Int", 0, "Int", 0, "UInt", 0x15)
+        }
+        DllCall("RedrawWindow", "Ptr", s.hwnd, "Ptr", 0, "Ptr", 0, "UInt", 0x185)
+    }
+    si := Buffer(28, 0)
+    NumPut("UInt", 28, "UInt", 0x7, "Int", 0, "Int", s.content - 1, "UInt", s.page, "Int", s.pos, si)
+    DllCall("SetScrollInfo", "Ptr", s.hwnd, "Int", 1, "Ptr", si, "Int", 1)
+}
+
+OnSettingsVScroll(wParam, lParam, msg, hwnd) {
+    s := SettingsScrollState()
+    if (lParam || !s.hwnd || hwnd != s.hwnd)
+        return
+    code := wParam & 0xFFFF
+    if (code = 0)
+        SettingsScrollTo(s.pos - 40)
+    else if (code = 1)
+        SettingsScrollTo(s.pos + 40)
+    else if (code = 2)
+        SettingsScrollTo(s.pos - s.page)
+    else if (code = 3)
+        SettingsScrollTo(s.pos + s.page)
+    else if (code = 4 || code = 5) {
+        si := Buffer(28, 0)
+        NumPut("UInt", 28, "UInt", 0x10, si)    ; SIF_TRACKPOS
+        DllCall("GetScrollInfo", "Ptr", s.hwnd, "Int", 1, "Ptr", si)
+        SettingsScrollTo(NumGet(si, 24, "Int"))
+    }
+    return 0
+}
+
+OnSettingsWheel(wParam, lParam, msg, hwnd) {
+    s := SettingsScrollState()
+    if (!s.hwnd || DllCall("GetAncestor", "Ptr", hwnd, "UInt", 2, "Ptr") != s.hwnd)
+        return
+    cls := ""
+    try cls := WinGetClass("ahk_id " hwnd)
+    if RegExMatch(cls, "i)ListView|ListBox|ComboBox|RichEdit|trackbar")
+        return    ; these scroll themselves
+    delta := (wParam >> 16) & 0xFFFF
+    SettingsScrollTo(s.pos + ((delta > 0x7FFF) ? 60 : -60))
+    return 0
 }
 
 OnMouseMoveMsg(wParam, lParam, msg, hwnd) {
@@ -1915,7 +2061,7 @@ SyncSettingsLiveRefreshTimer(*) {
         return
     }
 
-    CareUiRefs["hoursTxt"].Text := "Active time since refresh: " FormatDuration(oledActiveMsSinceRefresh)
+    try CareUiRefs["hoursTxt"].Text := "Active time since refresh: " FormatDuration(oledActiveMsSinceRefresh)
 }
 
 CloseSettingsGui(*) {
@@ -2010,7 +2156,7 @@ CommitSettingsFromGui(
     global Extra_HDR_Desktop_Sec, Extra_HDR_Normal_Sec, Extra_HDR_Comp_Sec, Extra_HDR_Paused_Sec
     global Comp_Games_List, Excluded_Processes_List, TrayMenuItems, Tray_Menu_Config, lastCompCheckTick, lastExcludedCheckTick
     global Media_Players_List, Browsers_List
-    global isAutoPrimaryDimmed, isManualBlackoutOn, isManualPrimaryDimOn, isAutoExtraDimmed, isManualExtraDimOn, manualExtraMonSet
+    global isAutoPrimaryDimmed, isManualBlackoutOn, isManualPrimaryDimOn, isAutoExtraDimmed, isManualExtraDimOn, manualExtraMonSet, extraMonDimmedSet
     global ThemeRebuilding
 
     savedTab := 1
@@ -2039,16 +2185,16 @@ CommitSettingsFromGui(
     Primary_Fade_Ms               := Max(0, Min(2000, Integer(priFade)))
 
     OLED_Refresh_Reminder_Enabled := !!refreshRem
-    OLED_Refresh_Reminder_Days    := IsNumber(refreshDays)   ? Max(0, Min(365, Integer(refreshDays))) : 0
-    OLED_Refresh_Reminder_Hours   := IsNumber(refreshHours)  ? Max(0, Min(23, Integer(refreshHours))) : 1
-    OLED_Refresh_Reminder_Minutes := IsNumber(refreshMins)   ? Max(0, Min(59, Integer(refreshMins))) : 30
-    OLED_Refresh_Popup_Monitor    := IsNumber(popupMon)      ? Max(1, Min(5, Integer(popupMon)))      : 1
+    OLED_Refresh_Reminder_Days    := BrowserNum(refreshDays, 0, 0, 365)
+    OLED_Refresh_Reminder_Hours   := BrowserNum(refreshHours, 1, 0, 23)
+    OLED_Refresh_Reminder_Minutes := BrowserNum(refreshMins, 30, 0, 59)
+    OLED_Refresh_Popup_Monitor    := BrowserNum(popupMon, 1, 1, 5)
     OLED_Refresh_Alert_Style      := (alertStyle = "Notification") ? "Notification" : "Popup"
     OLED_Refresh_Popup_Sound      := (popupSound != "") ? popupSound : "None"
 
     Dim_Sound_Enabled             := !!dimSound
     Wake_Sound_Enabled            := !!wakeSound
-    Sound_Volume_Step             := IsNumber(soundVolStep) ? Max(0, Min(3, Integer(soundVolStep))) : 2
+    Sound_Volume_Step             := BrowserNum(soundVolStep, 2, 0, 3)
 
     Primary_SDR_Desktop_Sec       := BrowserNum(sdrDesk,  23, 0, 3600)
     Primary_SDR_Normal_Sec        := BrowserNum(sdrNorm,  35, 0, 3600)
@@ -2064,19 +2210,22 @@ CommitSettingsFromGui(
         SetWakeMode(mIdx, mc.ddlWake.Value)
         SetWakeAllMonitors(mc.chkWakeAll.Value)
         SetGentleDim(mIdx, mc.chkGentle.Value)
-        SetExtraMonSetting(mIdx, "HdrSdrMode",    mc.chkHdrSdr.Value)
-        SetExtraMonSetting(mIdx, "CompAutoSdr",   mc.chkCompSdr.Value)
+        ; When HDR is not reported as supported the checkboxes are disabled and unchecked, so keep the saved values
+        if mc.hdrSupported {
+            SetExtraMonSetting(mIdx, "HdrSdrMode",    mc.chkHdrSdr.Value)
+            SetExtraMonSetting(mIdx, "CompAutoSdr",   mc.chkCompSdr.Value)
+        }
         SetExtraMonSetting(mIdx, "DimPercent",    mc.sldDark.Value)
         SetExtraMonSetting(mIdx, "HdrDimPercent", mc.sldHdrDark.Value)
         SetExtraMonSetting(mIdx, "FadeMs",        mc.sldFade.Value)
-        SetExtraMonSetting(mIdx, "SdrDesk",       IsNumber(mc.edtSdrDesk.Value)  ? mc.edtSdrDesk.Value  : 15)
-        SetExtraMonSetting(mIdx, "SdrNorm",       IsNumber(mc.edtSdrNorm.Value)  ? mc.edtSdrNorm.Value  : 5)
-        SetExtraMonSetting(mIdx, "SdrComp",       IsNumber(mc.edtSdrComp.Value)  ? mc.edtSdrComp.Value  : 5)
-        SetExtraMonSetting(mIdx, "SdrPause",      IsNumber(mc.edtSdrPause.Value) ? mc.edtSdrPause.Value : 10)
-        SetExtraMonSetting(mIdx, "HdrDesk",       IsNumber(mc.edtHdrDesk.Value)  ? mc.edtHdrDesk.Value  : 15)
-        SetExtraMonSetting(mIdx, "HdrNorm",       IsNumber(mc.edtHdrNorm.Value)  ? mc.edtHdrNorm.Value  : 5)
-        SetExtraMonSetting(mIdx, "HdrComp",       IsNumber(mc.edtHdrComp.Value)  ? mc.edtHdrComp.Value  : 5)
-        SetExtraMonSetting(mIdx, "HdrPause",      IsNumber(mc.edtHdrPause.Value) ? mc.edtHdrPause.Value : 10)
+        SetExtraMonSetting(mIdx, "SdrDesk",       BrowserNum(mc.edtSdrDesk.Value, 15, 0, 3600))
+        SetExtraMonSetting(mIdx, "SdrNorm",       BrowserNum(mc.edtSdrNorm.Value, 5, 0, 3600))
+        SetExtraMonSetting(mIdx, "SdrComp",       BrowserNum(mc.edtSdrComp.Value, 5, 0, 3600))
+        SetExtraMonSetting(mIdx, "SdrPause",      BrowserNum(mc.edtSdrPause.Value, 10, 0, 3600))
+        SetExtraMonSetting(mIdx, "HdrDesk",       BrowserNum(mc.edtHdrDesk.Value, 15, 0, 3600))
+        SetExtraMonSetting(mIdx, "HdrNorm",       BrowserNum(mc.edtHdrNorm.Value, 5, 0, 3600))
+        SetExtraMonSetting(mIdx, "HdrComp",       BrowserNum(mc.edtHdrComp.Value, 5, 0, 3600))
+        SetExtraMonSetting(mIdx, "HdrPause",      BrowserNum(mc.edtHdrPause.Value, 10, 0, 3600))
     }
 
 Desktop_Hide_Enabled          := !!deskHide
@@ -2150,6 +2299,7 @@ Desktop_Hide_Enabled          := !!deskHide
     activeExtraAlphaCap := GetActiveExtraDimAlpha()
     if ((!IsAnyExtraMonAutoEnabled() || activeExtraAlphaCap = 0) && isAutoExtraDimmed && manualExtraMonSet.Count = 0) {
         isAutoExtraDimmed := false
+        extraMonDimmedSet := Map()
         StartExtraFade(0)
     } else if (isAutoExtraDimmed || isManualExtraDimOn || manualExtraMonSet.Count > 0) {
         StartExtraFade(activeExtraAlphaCap)
@@ -2176,15 +2326,6 @@ Desktop_Hide_Enabled          := !!deskHide
     }
 }
 
-RepaintSettingsGui() {
-    global SettingsGui
-    if !IsObject(SettingsGui) {
-        return
-    }
-    try {
-        DllCall("RedrawWindow", "Ptr", SettingsGui.Hwnd, "Ptr", 0, "Ptr", 0, "UInt", 0x0181)          ; INVALIDATE|ALLCHILDREN|UPDATENOW (no erase flicker)
-    }
-}
 
 
 ; ==============================================================================

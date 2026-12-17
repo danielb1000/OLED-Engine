@@ -120,7 +120,7 @@ GetFriendlyMonitorName(monIdx) {
         monDev := Buffer(840, 0)
         NumPut("UInt", 840, monDev, 0)
         if DllCall("user32\EnumDisplayDevicesW", "Str", gdiName, "UInt", 0, "Ptr", monDev.Ptr, "UInt", 0, "Int") {
-            monStr := Trim(StrGet(monDev.Ptr + 72, 128, "UTF-16"))
+            monStr := Trim(StrGet(monDev.Ptr + 68, 128, "UTF-16"))
             if (monStr != "" && monStr != "Generic PnP Monitor" && monStr != "Generic Monitor") {
                 return monStr
             }
@@ -171,11 +171,6 @@ GetExtraMonitorAtPoint(x, y) {
     return 0
 }
 
-IsPointOnPrimaryMonitor(x, y) {
-    primaryIdx := MonitorGetPrimary()
-    MonitorGet(primaryIdx, &mLeft, &mTop, &mRight, &mBottom)
-    return (x >= mLeft && x < mRight && y >= mTop && y < mBottom)
-}
 
 IsPointOnExtraMonitor(x, y) {
     return (GetExtraMonitorAtPoint(x, y) > 0)
@@ -187,32 +182,57 @@ OnDisplayOrPowerChange(wParam, lParam, msg, hwnd) {
         return
     }
     lastDisplayChangeTick := A_TickCount
+    if (msg = 0x0218) {
+        ResetAllIdleTimers()    ; time spent asleep is not idle time
+        PowerResumeFlag(true)
+    }
     SetTimer(HandleDisplayOrPowerChange, -500)               ; a burst of messages becomes one handler run
 SetTimer(() => (IsObject(SettingsGui) ? BackdropCheckMonitorNow(SettingsGui.Hwnd, true) : 0), -150)
 }
 
+; Set by a resume from sleep; read (and cleared) by the handler below
+PowerResumeFlag(set) {
+    static pending := false
+    if set {
+        return pending := true
+    }
+    was := pending, pending := false
+    return was
+}
 HandleDisplayOrPowerChange() {
     global isManualBlackoutOn, isManualPrimaryDimOn, isAutoPrimaryDimmed, isAutoExtraDimmed, isManualExtraDimOn
     global manualExtraMonSet, cachedHdrState, Active_HDR_Mode, lastHdrCheckTick, lastConnectedMonitorCount, SettingsGui, SettingsActiveTab
     global lastDisplayChangeTick
-    static lastSig := ""
+    static lastSig := "", lastPrimaryIdx := 0
 
     InvalidateDisplayTopoCache()
     newHdr := QueryWindowsPrimaryHdrState()
     newMonCount := GetDetectedMonitorCount()
+    newPriIdx := MonitorGetPrimary()
 
     ; Some monitors re-announce the same setup again and again (VRR / HDR handshakes). If nothing really changed, leave everything alone.
-    sig := newMonCount "|" (newHdr ? "1" : "0")
+    sig := newMonCount "|" (newHdr ? "1" : "0") "|p" newPriIdx
     Loop newMonCount {
         try {
             MonitorGet(A_Index, &l, &t, &r, &b)
             sig .= "|" l "," t "," r "," b
         }
+        try sig .= (GetMonitorHdrInfo(A_Index).enabled ? "h" : "s")    ; HDR / SDR of every monitor, not only Monitor 1
     }
-    if (sig = lastSig) {
+    resumed := PowerResumeFlag(false)
+    if (sig = lastSig && !resumed) {
         return
     }
     lastSig := sig
+    if resumed {
+        ResetAllIdleTimers()    ; time spent asleep is not idle time (also covers a resume whose display message arrived late)
+    }
+    primaryChanged := (lastPrimaryIdx > 0 && lastPrimaryIdx != newPriIdx)
+    lastPrimaryIdx := newPriIdx
+    if (primaryChanged || newMonCount < lastConnectedMonitorCount) {
+        ; A monitor was unplugged or another one became the Windows primary: a held Peek would put back dims for the old layout
+        CancelPeekState()
+    }
 
     cachedHdrState := newHdr
     Active_HDR_Mode := newHdr
@@ -225,6 +245,24 @@ HandleDisplayOrPowerChange() {
         if !isManualBlackoutOn {
             StartPrimaryOverlayFade(GetActivePrimaryDimAlpha())
         }
+    }
+    ; Forget manual dims of monitors that are gone, and of the monitor that just became the Windows primary
+    ; (the primary is handled by Monitor 1's own state, not by the extra-monitor set)
+    global extraMonDimmedSet
+    for monIdx in extraMonDimmedSet.Clone() {
+        if (monIdx > newMonCount || monIdx = MonitorGetPrimary()) {
+            extraMonDimmedSet.Delete(monIdx)
+        }
+    }
+    pruned := false
+    for monIdx in manualExtraMonSet.Clone() {
+        if (monIdx > newMonCount || monIdx = MonitorGetPrimary()) {
+            manualExtraMonSet.Delete(monIdx)
+            pruned := true
+        }
+    }
+    if (pruned && manualExtraMonSet.Count = 0 && !isAutoExtraDimmed && !isManualExtraDimOn) {
+        StartExtraFade(0)
     }
     if (isAutoExtraDimmed || isManualExtraDimOn || manualExtraMonSet.Count > 0) {
         if (newMonCount <= 1) {
@@ -241,7 +279,7 @@ HandleDisplayOrPowerChange() {
     SetupTrayMenu()
     SyncLiveHdrIndicators()
 
-    if (newMonCount != lastConnectedMonitorCount) {
+    if (newMonCount != lastConnectedMonitorCount || primaryChanged) {
         lastConnectedMonitorCount := newMonCount
         if IsObject(SettingsGui) {
             savedTab := SettingsActiveTab
@@ -552,6 +590,7 @@ BuildPrimaryMonitorTab(g, tabs, lay, priIdx, priHdrInfo, liveHdr) {
         , ddlPriWake: ddlPriWake
         , chkPriWakeAll: chkPriWakeAll
         , chkPriGentle: chkPriGentle
+        , hdrSupported: priHdrInfo.supported
         , chkHdrSdr: chkHdrSdr
         , chkCompSdr: chkCompSdr
         , sldPriDark: sldPriDark
@@ -570,35 +609,6 @@ BuildPrimaryMonitorTab(g, tabs, lay, priIdx, priHdrInfo, liveHdr) {
 ; ---- Live Status box (Monitor tabs) -------------------------------------------
 ; Settings is the active window while it is open, so the foreground app is always "OLED Engine". In that
 ; case the first normal window behind it is used, which is the app the engine would see if Settings were closed.
-GetLiveStatusSnapshot() {
-    ownPid := DllCall("GetCurrentProcessId", "UInt")
-    snap := GetForegroundWindowSnapshot()
-    if (snap.pid != ownPid) {
-        return snap
-    }
-    hwnd := DllCall("GetTopWindow", "Ptr", 0, "Ptr")
-    Loop 300 {
-        if !hwnd {
-            break
-        }
-        try {
-            if (DllCall("IsWindowVisible", "Ptr", hwnd) && !DllCall("IsIconic", "Ptr", hwnd)) {
-                pid    := WinGetPID("ahk_id " hwnd)
-                title  := WinGetTitle("ahk_id " hwnd)
-                cls    := WinGetClass("ahk_id " hwnd)
-                exStyle := WinGetExStyle("ahk_id " hwnd)
-                cloaked := 0
-                DllCall("dwmapi\DwmGetWindowAttribute", "Ptr", hwnd, "UInt", 14, "UInt*", &cloaked, "UInt", 4)
-                if (pid != ownPid && title != "" && !cloaked && !(exStyle & 0x80)
-                    && cls != "Progman" && cls != "WorkerW" && cls != "Shell_TrayWnd" && cls != "Shell_SecondaryTrayWnd") {
-                    return { hwnd: hwnd, class: cls, exe: WinGetProcessName("ahk_id " hwnd), pid: pid, title: title, valid: true }
-                }
-            }
-        }
-        hwnd := DllCall("GetWindow", "Ptr", hwnd, "UInt", 2, "Ptr")
-    }
-    return { hwnd: 0, class: "", exe: "", pid: 0, title: "", valid: false }
-}
 
 ; [live-tidy] The one separator used between the two halves of every Live Status line (the countdown prefix measures it too)
 LiveStatusSep() {
@@ -1054,4 +1064,4 @@ GetExtraMonTrayLabel(monIdx) {
     hkDisp := ""
     try hkDisp := FormatHotkeyForDisplay(GetMonitorHotkeyVar(monIdx))
     return (hkDisp != "") ? ("Dim / Blackout Monitor " monIdx " (" hkDisp ")") : ("Dim / Blackout Monitor " monIdx)
-}
+}

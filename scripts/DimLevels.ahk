@@ -114,24 +114,3 @@ GetPrimaryTimeoutSeconds(ctx := "") {
     }
 }
 
-GetExtraTimeoutSeconds(ctx := "") {
-    global Extra_SDR_Desktop_Sec, Extra_SDR_Normal_Sec, Extra_SDR_Comp_Sec, Extra_SDR_Paused_Sec
-    global Extra_HDR_Desktop_Sec, Extra_HDR_Normal_Sec, Extra_HDR_Comp_Sec, Extra_HDR_Paused_Sec
-    global Extra_HDR_SDR_Mode_Enabled
-
-    if (ctx = "") {
-        ctx := GetExtraContext()
-    }
-    useHdr := Extra_HDR_SDR_Mode_Enabled && IsAnyExtraDisplayHdrEnabled()
-
-    switch ctx {
-        case "comp_game":
-            return useHdr ? Extra_HDR_Comp_Sec : Extra_SDR_Comp_Sec
-        case "normal_game":
-            return useHdr ? Extra_HDR_Normal_Sec : Extra_SDR_Normal_Sec
-        case "movie_paused":
-            return useHdr ? Extra_HDR_Paused_Sec : Extra_SDR_Paused_Sec
-        default:
-            return useHdr ? Extra_HDR_Desktop_Sec : Extra_SDR_Desktop_Sec
-    }
-}

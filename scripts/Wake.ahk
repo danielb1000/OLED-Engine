@@ -558,6 +558,11 @@ ProcessManualExtraWake(now, hasCursorPos, curX, curY, activeExtraMon, inputHappe
         return false
     }
 
+    ; [fix] the dim hotkey's own key press / mouse movement must not wake the monitor it just dimmed
+    startTick := manualExtraMonStartTick.Has(activeExtraMon) ? manualExtraMonStartTick[activeExtraMon] : manualExtraStartTick
+    if (now - startTick <= MANUAL_WAKE_GRACE_MS) {
+        return false
+    }
     woke := WakeManualExtraMon(activeExtraMon, now)
     if woke {
         WakeAllMonitorsNow(now)    ; [wake-all]
@@ -615,33 +620,6 @@ ProcessManualPrimaryWake(now, hasCursorPos, curX, curY, onExtraNow, inputHappene
     return true
 }
 
-IsGamepadActive(&lastPackets) {
-    static xinputDll := LoadXInputLibrary()
-    static nextProbe := [0, 0, 0, 0]
-    if !xinputDll {
-        return false
-    }
-    stateBuf := Buffer(16, 0)
-    active := false
-    now := A_TickCount
-    Loop 4 {
-        i := A_Index
-        if (now < nextProbe[i]) {
-            continue
-        }
-        res := DllCall(xinputDll "\XInputGetState", "UInt", i - 1, "Ptr", stateBuf.Ptr, "UInt")
-        if (res = 0) {
-            pkt := NumGet(stateBuf, 0, "UInt")
-            if (pkt != lastPackets[i]) {
-                lastPackets[i] := pkt
-                active := true
-            }
-        } else {
-            nextProbe[i] := now + 3000   ; empty slot: ask again in 3 s
-        }
-    }
-    return active
-}
 
 LoadXInputLibrary() {
     for dllName in ["xinput1_4.dll", "xinput9_1_0.dll", "xinput1_3.dll"] {

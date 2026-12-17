@@ -13,10 +13,39 @@ PortableFileNames() {
 ; Values that belong to THIS PC: an import keeps the local value
 PortableLocalKeys() {
     return [["settings.ini", "General", "DebugLogPath"]
+          , ["settings.ini", "General", "HideTrayIcon"]
+          , ["settings.ini", "General", "StartWin"]
+          , ["settings.ini", "App", "UtilOpenSettingsHotkey"]
+          , ["settings.ini", "Updates", "AutoCheck"]
           , ["AutomationConfig.ini", "Paths", "NpiExe"]
           , ["AutomationConfig.ini", "Paths", "NipOff"]
           , ["AutomationConfig.ini", "Paths", "NipOn"]
           , ["AutomationConfig.ini", "State", "LastGsyncState"]]
+}
+
+; Removes this-PC values and the cached exe paths ([IconPaths] / [Icons]) from one file's text
+StripLocalEntries(name, text) {
+    out := ""
+    section := ""
+    for line in StrSplit(StrReplace(text, "`r", ""), "`n") {
+        if RegExMatch(line, "^\s*\[(.*?)\]", &m) {
+            section := Trim(m[1])
+        }
+        if ((name = "AutomationConfig.ini" && section = "IconPaths") || (name = "panel_zones.ini" && section = "Icons")) {
+            continue
+        }
+        key := InStr(line, "=") ? Trim(SubStr(line, 1, InStr(line, "=") - 1)) : ""
+        isLocal := false
+        for k in PortableLocalKeys() {
+            if (k[1] = name && k[2] = section && k[3] = key) {
+                isLocal := true
+            }
+        }
+        if !isLocal {
+            out .= line "`n"
+        }
+    }
+    return out
 }
 
 ExportSettings() {
@@ -47,7 +76,7 @@ ExportSettings() {
                 continue
             }
             text := (name = "OLED Engine.presets.ini") ? FileRead(src, "UTF-8") : FileRead(src)
-            out .= "@@FILE " name "`n" RTrim(StrReplace(text, "`r", ""), "`n") "`n"
+            out .= "@@FILE " name "`n" RTrim(StripLocalEntries(name, text), "`n") "`n"
             count += 1
         }
         f := FileOpen(dest, "w", "UTF-8")
@@ -80,12 +109,9 @@ ParseSettingsPackage(text) {
                 files[cur] := ""
             }
         } else if (cur != "") {
-            ; Settings values are later written into the script, so quotes and backticks are removed
+            ; Settings values are later written into the script, so quotes are removed
             if (cur = "settings.ini") {
-                line := StrReplace(StrReplace(line, '"', ""), "``", "")
-                if RegExMatch(line, "^[^=\[]+=") {
-                    line := StrReplace(line, ";", "")
-                }
+                line := StrReplace(line, '"', "")
             }
             files[cur] .= line "`r`n"
         }
@@ -94,7 +120,7 @@ ParseSettingsPackage(text) {
 }
 
 ImportSettings() {
-    global ConfigDir, IniPath, SettingsGui, Run_As_Admin, Never_Dim_On_Share
+    global ConfigDir, IniPath, SettingsGui, Run_As_Admin, Never_Dim_On_Share, SkipCareSave
     if IsObject(SettingsGui) {
         SettingsGui.Opt("+OwnDialogs")
     }
@@ -127,19 +153,23 @@ ImportSettings() {
     keep := []
     for k in PortableLocalKeys() {
         path := ConfigDir "\" k[1]
-        keep.Push({ path: path, sec: k[2], key: k[3], val: IniRead(path, k[2], k[3], "") })
+        keep.Push({ name: k[1], path: path, sec: k[2], key: k[3], val: IniRead(path, k[2], k[3], "") })
     }
     localAdmin := Run_As_Admin
     try {
         for name, text in files {
             f := FileOpen(ConfigDir "\" name, "w", (name = "OLED Engine.presets.ini") ? "UTF-8" : "UTF-16")
-            f.Write(text)
+            f.Write(StripLocalEntries(name, text))
             f.Close()
         }
         for item in keep {
-            if files.Has(RegExReplace(item.path, ".*\\")) {
+            if (files.Has(item.name) && item.val != "") {
                 IniWrite(item.val, item.path, item.sec, item.key)
             }
+        }
+        ; An imported automation list can close programs, so it stays off until you turn it on yourself
+        if files.Has("AutomationConfig.ini") {
+            IniWrite(0, ConfigDir "\AutomationConfig.ini", "General", "Enabled")
         }
         ; Load everything into memory, so the script lines and the exit handlers match the imported files
         LoadPresetsFromIni()
@@ -160,6 +190,9 @@ ImportSettings() {
         MsgBox("Import failed part-way:`n" err.Message "`n`nUse Restore Backup and pick the folder marked 'before import'.", "Import settings", "Icon!")
         return
     }
+    SkipCareSave := true    ; the exit handlers must not overwrite the OLED-care stats that were just imported
+    SetTimer(SaveSettingsDeferred, 0)
+    SetTimer(SavePresetsToIni, 0)
     Reload()
 }
 
@@ -200,6 +233,7 @@ ResetGeneralTab(ui) {
     SetCtl(ui.startWin, 1)
     SetCtl(ui.startMin, 1)
     SetCtl(ui.share, 1)
+    SetCtl(ui.hideTray, 0)
     ui.comp.Value := ""
     ui.excluded.Value := ""
     ui.players.Value := JoinArray(Default_Media_Player_Processes, ", ")
@@ -235,10 +269,10 @@ ResetCareTab(ui) {
         SetCtl(tb.chk, 0)
         SetCtl(tb.auto, 0)
         tb.sty.Value := 1
+        SetCtl(tb.hover, 1)
         SetCtl(tb.sld, 60)
         tb.pct.Text := "60%"
         tb.ddl.Value := 1
-        SetCtl(tb.hover, 1)
         SetCtl(tb.sldDly, TaskbarDimming.HOVER_RELEASE_MS)
         tb.txtDly.Text := TaskbarDimming.HOVER_RELEASE_MS " ms"
         SetCtl(tb.sldFade, TaskbarDimming.FADE_IN_MS)
@@ -249,6 +283,7 @@ ResetCareTab(ui) {
 }
 
 ResetZonesTab() {
+    PanelZones.ResetTab()    ; per-app and per-zone values
     ctl := PanelZones._Ctl
     PanelZones._DEnabled := false
     PanelZones._DDim := 100
@@ -288,7 +323,7 @@ OpenSettingsFolder() {
     if !DirExist(iniDir) {
         try DirCreate(iniDir)
     }
-    try Run('explorer.exe "' iniDir '"')
+    RunAsDesktopUser(A_WinDir "\explorer.exe", '"' iniDir '"')
 }
 
 ; Copies the script (it stores most settings inside itself) and every .ini into backups\Backup <date time>.
@@ -324,6 +359,7 @@ BackupSettingsNow(quiet := false, tag := "") {
 }
 
 RestoreSettingsBackup() {
+    global SkipCareSave
     global ConfigDir
     root := A_ScriptDir "\backups"
     try DirCreate(root)
@@ -333,7 +369,9 @@ RestoreSettingsBackup() {
     }
     picked := RTrim(picked, "\")
     scriptSrc := picked "\" A_ScriptName
-    hasScript := (!A_IsCompiled && FileExist(scriptSrc))
+    ; Only backups from our own backups folder may replace the script (it is code that gets run)
+    ownBackup := InStr(picked "\", root "\") = 1 && !InStr(picked, "\..")
+    hasScript := (ownBackup && !A_IsCompiled && FileExist(scriptSrc))
     hasIni := false
     specs := GetSettingsBackupDirs()
     specs.Push(["data-config", ConfigDir])   ; backups made by older versions used this folder name
@@ -355,6 +393,9 @@ RestoreSettingsBackup() {
     if (BackupSettingsNow(true, " (before restore)") = "") {
         return
     }
+    SetTimer(SaveSettingsDeferred, 0)    ; a pending deferred save must not rewrite the restored script / settings
+    SetTimer(SavePresetsToIni, 0)
+    SkipCareSave := true
     try {
         for spec in specs {
             srcDir := picked "\" spec[1]
@@ -366,12 +407,32 @@ RestoreSettingsBackup() {
                 FileCopy(A_LoopFilePath, spec[2] "\" A_LoopFileName, 1)
             }
         }
+        ScrubRestoredSettings(ownBackup)
         if hasScript {
             FileCopy(scriptSrc, A_ScriptFullPath, 1)
         }
     } catch as err {
+        SkipCareSave := false
         MsgBox("Restore failed part-way:`n" err.Message "`n`nYour previous settings were saved in the 'backups' folder (marked 'before restore').", "Restore Backup", "Icon!")
         return
     }
     Reload()
+}
+
+; A restored file gets the same checks as an imported one
+ScrubRestoredSettings(ownBackup) {
+    global ConfigDir
+    try IniDelete(ConfigDir "\AutomationConfig.ini", "IconPaths")
+    try IniDelete(ConfigDir "\panel_zones.ini", "Icons")
+    for k in [["settings.ini", "General", "DebugLogPath"], ["AutomationConfig.ini", "Paths", "NpiExe"]
+            , ["AutomationConfig.ini", "Paths", "NipOff"], ["AutomationConfig.ini", "Paths", "NipOn"]] {
+        path := ConfigDir "\" k[1]
+        val := IniRead(path, k[2], k[3], "")
+        if (val != "" && !IsLocalPath(val)) {
+            IniDelete(path, k[2], k[3])
+        }
+    }
+    if (!ownBackup && FileExist(ConfigDir "\AutomationConfig.ini")) {
+        IniWrite(0, ConfigDir "\AutomationConfig.ini", "General", "Enabled")
+    }
 }

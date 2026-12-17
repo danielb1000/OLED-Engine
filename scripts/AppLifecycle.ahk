@@ -25,6 +25,7 @@ OnSessionChangeMsg(wParam, lParam, msg, hwnd) {
 
     if (wParam = 0x7) {
         ; WTS_SESSION_LOCK
+        CancelPeekState()    ; drop a held Peek first (without restoring dims), so releasing it later cannot bring overlays back
         isSessionLocked := true
         DebugLogEvent("Windows locked - overlays removed, cursor and desktop icons restored")
         if isManualBlackoutOn {
@@ -65,6 +66,11 @@ HasStartupArg() {
 
 SyncStartupRegistry(enable) {
     global StartupRegKey, StartupRegValueName
+    ; A rollback / previous-version copy running from the backups folder loads default settings.
+    ; It must never rewrite or delete the real autostart entry.
+    if (A_ScriptDir ~= "i)\\backups(\\|$)") {
+        return
+    }
     try {
         try RegDelete(StartupRegKey, "DisplayDimmerBlackout")
         if enable {
@@ -97,6 +103,7 @@ CleanupOnExit(exitReason, exitCode) {
     DebugLogEvent("OLED Engine stopped (" exitReason ")")
     for fn in [
         (*) => MediaSessionMonitor.Shutdown(),
+        (*) => NeverDim.PdhShutdown(),
         (*) => StopDesktopIconWinEventHook(),
         (*) => RestoreWindowsTaskbarAutoHideOnExit(),
         (*) => TaskbarDimming.Shutdown(),
@@ -104,7 +111,9 @@ CleanupOnExit(exitReason, exitCode) {
         (*) => UnregisterAllMonitorHotkeys(),
         (*) => SaveOledCareState(),
         (*) => RestoreDesktopIconsImmediate(),
-        (*) => RestoreSystemCursors()
+        (*) => RestoreSystemCursors(),
+        (*) => StopSoundPlayback(),
+        (*) => GdipStart(true)
     ] {
         try fn.Call()
         catch as err {
@@ -160,11 +169,6 @@ InitHideTrayIcon() {
     SetTimer(EnforceHideTrayIcon, 1000)
 }
 
-SetHideTrayIcon(on) {
-    global Hide_Tray_Icon
-    Hide_Tray_Icon := !!on
-    ApplyHideTrayIcon()    ; saved to settings.ini / the script by SettingsStore.ahk when Apply finishes
-}
 
 ; ------------------------------------------------------------------------------
 ; Moved out of OLED_Engine.ahk unchanged: settings-window code for this module
@@ -198,4 +202,4 @@ OnRunAdminToggle(ctrl, *) {
     } catch {
         ; UAC prompt was declined: keep running as before (the setting stays saved for the next start)
     }
-}
+}

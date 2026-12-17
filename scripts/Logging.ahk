@@ -33,7 +33,7 @@ OpenErrorLogFile() {
         MsgBox("No runtime errors have been logged yet.`n`nExpected path:`n" ErrorLogPath, "OLED Engine Error Log", "Iconi")
         return
     }
-    try Run('"' ErrorLogPath '"')
+    OpenInNotepad(ErrorLogPath)
 }
 
 OnScriptRuntimeError(err, mode) {
@@ -94,7 +94,7 @@ OnScriptRuntimeError(err, mode) {
         }
         dump .= "`r`n"
 
-        PrependToLogFile(ErrorLogPath, dump)
+        PrependToLogFile(ErrorLogPath, RedactPaths(dump))
     }
     return 1
 }
@@ -104,6 +104,9 @@ OnScriptRuntimeError(err, mode) {
 PrependToLogFile(path, text) {
     prevCritical := Critical("On")
     try {
+        if (IsReparsePoint(path) || IsReparsePoint(path ".tmp")) {
+            return
+        }
         old := ""
         try old := FileRead(path, "UTF-8")
         tmp := path ".tmp"
@@ -123,10 +126,39 @@ GetEffectiveDebugLogPath(overridePath := "") {
     if (raw = "") {
         return DefaultDebugLogPath
     }
+    ; Checked BEFORE the path is touched: a UNC path would sign in to a remote machine just by being looked at
+    if !(raw ~= 'i)^[a-z]:\\[^"<>|*?:\r\n]*$') {
+        return DefaultDebugLogPath
+    }
     if DirExist(raw) {
-        return RTrim(raw, "\/") . "\OLEDEngine.debug.log"
+        raw := RTrim(raw, "\/") . "\OLEDEngine.debug.log"
+    }
+    if (!(raw ~= "i)\.(log|txt)$") || HasReparsePoint(raw)) {
+        return DefaultDebugLogPath
     }
     return raw
+}
+
+IsReparsePoint(path) {
+    return InStr(FileExist(path), "L") > 0
+}
+
+; True if the file or any folder above it is a link or junction
+HasReparsePoint(path) {
+    current := ""
+    for part in StrSplit(path, "\") {
+        current .= (A_Index = 1) ? part : "\" part
+        if (A_Index > 1 && IsReparsePoint(current)) {
+            return true
+        }
+    }
+    return false
+}
+
+OpenInNotepad(path) {
+    if !RunAsDesktopUser(A_WinDir "\System32\notepad.exe", '"' path '"') {
+        MsgBox("Could not open:`n" path, "OLED Engine", "Icon!")
+    }
 }
 
 OpenDebugLogFile(overridePath := "") {
@@ -137,7 +169,7 @@ OpenDebugLogFile(overridePath := "") {
             f.Write(FormatTime(, "yyyy-MM-dd hh:mm:ss tt") " | INFO  | Debug log started (newest entries are at the top)`r`n")
             f.Close()
         }
-        Run('"' logPath '"')
+        OpenInNotepad(logPath)
     } catch as err {
         MsgBox("Could not open log file:`n" logPath "`n`n" err.Message, "Debug Log", "Icon!")
     }
@@ -146,6 +178,7 @@ OpenDebugLogFile(overridePath := "") {
 DebugLogEvent(msg, level := "INFO") {
     global Debug_Log_Enabled
     static lastMsg := "", lastTick := 0, repeatCount := 0
+    msg := RedactPaths(msg)
     PushRingLog(msg, level)
     if (!Debug_Log_Enabled || Debug_Log_Enabled != true) {
         return
@@ -187,6 +220,13 @@ DebugLogEvent(msg, level := "INFO") {
     lastMsg := msg
     lastTick := now
     repeatCount := 0
+}
+
+; Keeps the Windows user name and install folder out of logs people paste into bug reports
+RedactPaths(text) {
+    text := StrReplace(text, A_ScriptDir, "<app>")
+    profile := EnvGet("USERPROFILE")
+    return profile != "" ? StrReplace(text, profile, "%USERPROFILE%") : text
 }
 
 OnOff(v) {
@@ -272,6 +312,7 @@ ShowHideDiagnostics() {
         out .= "Desktop icon list found: " (lv ? "yes, visible=" (DllCall("IsWindowVisible", "Ptr", lv, "Int") ? "yes" : "no") : "NO") "`n"
     }
     out .= "Keyboard/mouse idle (ms): " A_TimeIdle "`n"
+    out := RedactPaths(out)
     A_Clipboard := out
     DebugLogEvent("Hide diagnostics: " StrReplace(out, "`n", " | "))
     SelfTest.Show(out)    ; report window with a "Run Self-Test" button (scripts\SelfTest.ahk)

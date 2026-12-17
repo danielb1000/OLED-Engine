@@ -272,7 +272,8 @@ GetTrayItemMenuLabel(id) {
             return "Auto Dim (manual dim only when off)"
         case "blackout":
             hkDisp := FormatHotkeyForDisplay(Mon1_Hotkey)
-            return (hkDisp != "") ? ("Dim / Blackout Monitor 1 (" hkDisp ")") : "Dim / Blackout Monitor 1"
+            priLbl := "Dim / Blackout Monitor " MonitorGetPrimary()
+            return (hkDisp != "") ? (priLbl " (" hkDisp ")") : priLbl
         case "sec_dim":
             extras := GetExtraMonitorIndices()
             return GetExtraMonTrayLabel(extras.Length ? extras[1] : 2)
@@ -340,7 +341,7 @@ SetupTrayMenu() {
                         }
                         hMenuAlertIcon := CreateStatusCircleIcon(refreshSt.state)
                         if hMenuAlertIcon {
-                            tray.SetIcon(label, "HICON:" hMenuAlertIcon)
+                            tray.SetIcon(label, "HICON:*" hMenuAlertIcon)
                         }
                     }
                 }
@@ -407,7 +408,7 @@ SetupTrayMenu() {
             }
             hMenuAlertIcon := CreateStatusCircleIcon(refreshSt.state)
             if hMenuAlertIcon {
-                tray.SetIcon(alertLbl, "HICON:" hMenuAlertIcon)
+                tray.SetIcon(alertLbl, "HICON:*" hMenuAlertIcon)
             }
         }
     }
@@ -453,8 +454,8 @@ OnTrayIconMsg(wParam, lParam, msg, hwnd) {
 
 EditScript(*) {
     try {
-        Run('notepad.exe "' A_ScriptFullPath '"')
+        RunAsDesktopUser(A_WinDir "\System32\notepad.exe", '"' A_ScriptFullPath '"')
     } catch {
         Edit()
     }
-}
+}

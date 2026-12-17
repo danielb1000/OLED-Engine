@@ -111,14 +111,14 @@ class PanelZones {
 
     static Load() {
         ini := PanelZones._Ini()
-        PanelZones.Enabled := Integer(IniRead(ini, "General", "Enabled", 0)) != 0
+        PanelZones.Enabled := PanelZones._Int(IniRead(ini, "General", "Enabled", 0), 0, 0, 1) != 0
         PanelZones.DimPct  := PanelZones._Int(IniRead(ini, "General", "DimPct", 100), 100, 0, 100)
         PanelZones.FadeMs  := PanelZones._Int(IniRead(ini, "General", "FadeMs", 300), 300, 0, 2000)
         ; older versions kept hover / delay as one global value: use it as the default for zones that have none
         legacyHover := PanelZones._Int(IniRead(ini, "General", "HoverClear", 1), 1, 0, 1)
         legacyDelay := PanelZones._Int(IniRead(ini, "General", "ReturnSec", 2), 2, 0, 600)
         zones := []
-        cnt := Integer(IniRead(ini, "General", "Count", 0))
+        cnt := PanelZones._Int(IniRead(ini, "General", "Count", 0), 0, 0, 200)
         Loop cnt {
             sec := "Zone" A_Index
             exe := Trim(IniRead(ini, sec, "Exe", ""))
@@ -129,7 +129,7 @@ class PanelZones {
             zones.Push({ name: IniRead(ini, sec, "Name", "Zone " A_Index), exe: exe
                 , title: IniRead(ini, sec, "Title", "")
                 , shape: (IniRead(ini, sec, "Shape", "rect") = "free") ? "free" : "rect"
-                , on: Integer(IniRead(ini, sec, "On", 1)) != 0, pts: pts
+                , on: PanelZones._Int(IniRead(ini, sec, "On", 1), 1, 0, 1) != 0, pts: pts
                 , gl: PanelZones._Int(IniRead(ini, sec, "GrowL", 0), 0, -1000, 1000)
                 , gt: PanelZones._Int(IniRead(ini, sec, "GrowT", 0), 0, -1000, 1000)
                 , gr: PanelZones._Int(IniRead(ini, sec, "GrowR", 0), 0, -1000, 1000)
@@ -154,7 +154,7 @@ class PanelZones {
                 , feB: PanelZones._Int(IniRead(ini, sec, "FeatherB", 0), 0, -500, 500) })
         }
         apps := PanelZones._NewMap()
-        appCnt := Integer(IniRead(ini, "General", "AppCount", 0))
+        appCnt := PanelZones._Int(IniRead(ini, "General", "AppCount", 0), 0, 0, 200)
         Loop appCnt {
             sec := "App" A_Index
             exe := Trim(IniRead(ini, sec, "Exe", ""))
@@ -185,8 +185,8 @@ class PanelZones {
         ini := PanelZones._Ini()
         oldCnt := 0
         oldApps := 0
-        try oldCnt := Integer(IniRead(ini, "General", "Count", 0))
-        try oldApps := Integer(IniRead(ini, "General", "AppCount", 0))
+        try oldCnt := PanelZones._Int(IniRead(ini, "General", "Count", 0), 0, 0, 200)
+        try oldApps := PanelZones._Int(IniRead(ini, "General", "AppCount", 0), 0, 0, 200)
         Loop oldCnt {
             try IniDelete(ini, "Zone" A_Index)
         }
@@ -914,7 +914,7 @@ class PanelZones {
         }
         for key, e in PanelZones._Ov {
             try {
-                ex := DllCall("GetWindowLongPtr", "Ptr", e.ov.Hwnd, "Int", -20, "Ptr")
+                ex := DllCall(WinLongFn("Get"), "Ptr", e.ov.Hwnd, "Int", -20, "Ptr")
                 out .= "    zone " StrSplit(key, "|")[1] ": click-through " ((ex & 0x20) ? "yes" : "NO") ", opacity " e.alpha "/255, visible " (e.shown ? "yes" : "no") ", hover-clear " (e.z.hover ? "on" : "OFF") "`n"
             }
         }
@@ -1012,6 +1012,14 @@ class PanelZones {
         }
     }
 
+    static _IsPickableWindow(w, ownPid) {
+        try {
+            return WinGetPID("ahk_id " w) != ownPid
+                && !(WinGetClass("ahk_id " w) ~= "^(Progman|WorkerW|Shell_TrayWnd|Shell_SecondaryTrayWnd)$")
+        }
+        return false
+    }
+
     static _IsMainWindow(hwnd, z) {
         if !DllCall("IsWindowVisible", "Ptr", hwnd, "Int") {
             return false
@@ -1019,7 +1027,7 @@ class PanelZones {
         if DllCall("GetWindow", "Ptr", hwnd, "UInt", 4, "Ptr") {        ; owned popup / dialog
             return false
         }
-        ex := DllCall("GetWindowLongPtr", "Ptr", hwnd, "Int", -20, "Ptr")
+        ex := DllCall(WinLongFn("Get"), "Ptr", hwnd, "Int", -20, "Ptr")
         if ((ex & 0x80) && !(ex & 0x40000)) {                            ; tool window without app-window flag
             return false
         }
@@ -1030,8 +1038,16 @@ class PanelZones {
         if (NumGet(rc, 8, "Int") - NumGet(rc, 0, "Int") < 120 || NumGet(rc, 12, "Int") - NumGet(rc, 4, "Int") < 80) {
             return false
         }
-        if (z.title != "" && !InStr(WinGetTitle(hwnd), z.title)) {
-            return false
+        if (z.title != "") {
+            winTitle := ""
+            try {
+                winTitle := WinGetTitle(hwnd)
+            } catch {
+                return false
+            }
+            if !InStr(winTitle, z.title) {
+                return false
+            }
         }
         return true
     }
@@ -1051,8 +1067,8 @@ class PanelZones {
             ov := Gui("-Caption +ToolWindow -DPIScale +E0x20 +E0x80000 +E0x08000000", "")
             ov.BackColor := "000000"
             ; make sure the overlay is really click-through: LAYERED | TRANSPARENT | NOACTIVATE | TOOLWINDOW
-            ex := DllCall("GetWindowLongPtr", "Ptr", ov.Hwnd, "Int", -20, "Ptr")
-            DllCall("SetWindowLongPtr", "Ptr", ov.Hwnd, "Int", -20, "Ptr", ex | 0x80000 | 0x20 | 0x08000000 | 0x80)
+            ex := DllCall(WinLongFn("Get"), "Ptr", ov.Hwnd, "Int", -20, "Ptr")
+            DllCall(WinLongFn("Set"), "Ptr", ov.Hwnd, "Int", -20, "Ptr", ex | 0x80000 | 0x20 | 0x08000000 | 0x80)
             if !per {
                 DllCall("SetLayeredWindowAttributes", "Ptr", ov.Hwnd, "UInt", 0, "UChar", 0, "UInt", 2)
             }
@@ -1066,10 +1082,10 @@ class PanelZones {
         ; the app, so activating the app (click, title bar) can no longer un-dim the zone for a frame. Office apps (they mishandled mouse
         ; input with an owned overlay) and elevated apps (refuse the owner change) keep the separate overlay kept in place by _KeepAbove.
         if !RegExMatch(z.exe, "i)^(winword|excel|powerpnt|outlook|onenote|msaccess|visio|mspub|devenv|unity)\.exe$") {
-            DllCall("SetWindowLongPtr", "Ptr", ov.Hwnd, "Int", -8, "Ptr", hwnd, "Ptr")    ; GWLP_HWNDPARENT = owner
+            DllCall(WinLongFn("Set"), "Ptr", ov.Hwnd, "Int", -8, "Ptr", hwnd, "Ptr")    ; GWLP_HWNDPARENT = owner
         }
         ; safety check: the overlay must be click-through (WS_EX_TRANSPARENT) or selecting text under a zone would not work
-        if !(DllCall("GetWindowLongPtr", "Ptr", ov.Hwnd, "Int", -20, "Ptr") & 0x20) {
+        if !(DllCall(WinLongFn("Get"), "Ptr", ov.Hwnd, "Int", -20, "Ptr") & 0x20) {
             PanelZones._Log("Overlay for " z.exe " is NOT click-through (WS_EX_TRANSPARENT missing)")
         }
         return { hwnd: hwnd, ov: ov, z: z, alpha: 0, af: 0.0, miss: 0, gone: false, mv: 0, stT: 0, stV: 4, shownAlpha: -1, shown: false, last: 0, dirty: false
@@ -1260,6 +1276,7 @@ class PanelZones {
                 DllCall("ShowWindow", "Ptr", ovHwnd, "Int", 0)
                 e.shown := false
             }
+            e.dirty := false
             return
         }
         if (e.alpha != e.shownAlpha) {
@@ -1287,7 +1304,7 @@ class PanelZones {
                 flags |= 0x0004    ; SWP_NOZORDER
             } else if prev {
                 after := prev
-            } else if (DllCall("GetWindowLongPtr", "Ptr", e.hwnd, "Int", -20, "Ptr") & 0x8) {
+            } else if (DllCall(WinLongFn("Get"), "Ptr", e.hwnd, "Int", -20, "Ptr") & 0x8) {
                 after := -1        ; app is AlwaysOnTop
             }
         } else {
@@ -1469,7 +1486,7 @@ class PanelZones {
         prev := DllCall("GetWindow", "Ptr", e.hwnd, "UInt", 3, "Ptr")
         after := prev
         if !prev {
-            after := (DllCall("GetWindowLongPtr", "Ptr", e.hwnd, "Int", -20, "Ptr") & 0x8) ? -1 : 0    ; app is topmost : top
+            after := (DllCall(WinLongFn("Get"), "Ptr", e.hwnd, "Int", -20, "Ptr") & 0x8) ? -1 : 0    ; app is topmost : top
         }
         DllCall("SetWindowPos", "Ptr", ov, "Ptr", after, "Int", 0, "Int", 0, "Int", 0, "Int", 0, "UInt", 0x0013)    ; NOMOVE | NOSIZE | NOACTIVATE
     }
@@ -1610,8 +1627,7 @@ class PanelZones {
         hl.BackColor := "2F6BFF"
         DllCall("SetLayeredWindowAttributes", "Ptr", hl.Hwnd, "UInt", 0, "UChar", 90, "UInt", 2)
         res := { hwnd: 0, done: false }
-        isValid := (w) => (w && DllCall("IsWindow", "Ptr", w, "Int") && WinGetPID("ahk_id " w) != ownPid
-            && !(WinGetClass("ahk_id " w) ~= "^(Progman|WorkerW|Shell_TrayWnd|Shell_SecondaryTrayWnd)$"))
+        isValid := (w) => (w && DllCall("IsWindow", "Ptr", w, "Int") && PanelZones._IsPickableWindow(w, ownPid))
         clickFn := (*) => (MouseGetPos(, , &w), isValid(w) ? (res.hwnd := w, res.done := true) : 0)
         stopFn  := (*) => (res.done := true)
         Hotkey("*LButton", clickFn, "On")
@@ -1651,7 +1667,11 @@ class PanelZones {
     ; Step 2: a drawing layer sits exactly over the chosen window and captures all mouse input.
     ; Returns { zones: [every zone added in this window], next: true when "Another App..." was pressed }.
     static _DrawOnWindow(hwnd) {
-        exe := WinGetProcessName("ahk_id " hwnd)
+        exe := ""
+        try exe := WinGetProcessName("ahk_id " hwnd)
+        if (exe = "") {
+            return { zones: [], next: false }
+        }
         try WinActivate("ahk_id " hwnd)
         Sleep(250)
         rc := PanelZones._WinRect(hwnd)
@@ -2261,9 +2281,12 @@ class PanelZones {
         ini := PanelZones._Ini()
         stored := ""
         try stored := IniRead(ini, "Icons", exe, "")
+        if !IsLocalPath(stored) {    ; a network path would sign in to that machine just by being looked at
+            stored := ""
+        }
         path := ""
         try path := WinGetProcessPath("ahk_exe " exe)
-        if (path != "") {
+        if IsLocalPath(path) {
             if (path != stored) {
                 try IniWrite(path, ini, "Icons", exe)
             }
@@ -2686,6 +2709,7 @@ class PanelZones {
         rc := Buffer(16, 0)
         DllCall("GetClientRect", "Ptr", lv.Hwnd, "Ptr", rc)
         usable := NumGet(rc, 8, "Int") - DllCall("GetSystemMetrics", "Int", 2, "Int") - 2
+        usable := Floor(usable * 96.0 / A_ScreenDPI)    ; ModifyCol widths are unscaled GUI units, the client rect is in screen pixels
         if (usable < 100) {
             usable := 100
         }
@@ -3151,4 +3175,8 @@ class PanelZones {
             PanelZones._SyncRuntime()
         }
     }
+}
+; 32-bit user32 has no *WindowLongPtr exports
+WinLongFn(verb) {
+    return "user32\" verb (A_PtrSize = 8 ? "WindowLongPtrW" : "WindowLongW")
 }

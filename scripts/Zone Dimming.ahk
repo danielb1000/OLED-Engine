@@ -121,11 +121,15 @@ class ZoneDimming {
         ZoneDimming.DiscardDraft()
     }
 
+    static _IniInt(ini, key, def) {
+        v := IniRead(ini, "BrowserDimming", key, def)
+        return IsInteger(v) ? Integer(v) : def
+    }
     static LoadConfig() {
         global Browser_Dim_FallbackH    ; old home of this setting (Browser tab): read once to carry the value over
         ini := ZoneDimming._GetConfigPath()
-        ZoneDimming.MonitorAwareEnabled     := Integer(IniRead(ini, "BrowserDimming", "MonitorAwareEnabled", 1)) != 0
-        ZoneDimming.PerBrowserHeightEnabled := Integer(IniRead(ini, "BrowserDimming", "PerBrowserHeightEnabled", 0)) != 0
+        ZoneDimming.MonitorAwareEnabled     := ZoneDimming._IniInt(ini, "MonitorAwareEnabled", 1) != 0
+        ZoneDimming.PerBrowserHeightEnabled := ZoneDimming._IniInt(ini, "PerBrowserHeightEnabled", 0) != 0
 
         loaded := ZoneDimming._CreateCaseInsensitiveMap()
         rawSection := IniRead(ini, "PerBrowserHeights", , "")
@@ -163,14 +167,20 @@ class ZoneDimming {
             }
         }
         ZoneDimming.BrowserFeathers := feathers
-        ZoneDimming.SideDimEnabled := Integer(IniRead(ini, "BrowserDimming", "SideDimEnabled", 0)) != 0
-        ZoneDimming.SideAutoDetect := Integer(IniRead(ini, "BrowserDimming", "SideAutoDetect", 1)) != 0
-        ZoneDimming.ForceFallbackH := Integer(IniRead(ini, "BrowserDimming", "ForceFallbackHeight", 0)) != 0
+        ZoneDimming.SideDimEnabled := ZoneDimming._IniInt(ini, "SideDimEnabled", 0) != 0
+        ZoneDimming.SideAutoDetect := ZoneDimming._IniInt(ini, "SideAutoDetect", 1) != 0
+        ZoneDimming.ForceFallbackH := ZoneDimming._IniInt(ini, "ForceFallbackHeight", 0) != 0
         fbIni := IniRead(ini, "BrowserDimming", "FallbackHeight", "")
         if IsInteger(fbIni) {
             ZoneDimming.FallbackHeightPx := Max(20, Min(400, Integer(fbIni)))
         } else {
-            ZoneDimming.FallbackHeightPx := (IsSet(Browser_Dim_FallbackH) && IsInteger(Browser_Dim_FallbackH)) ? Max(20, Min(400, Integer(Browser_Dim_FallbackH))) : 90
+            ; The presets ini is loaded after this, so read the old value from it directly
+            old := IsSet(Browser_Dim_FallbackH) ? Browser_Dim_FallbackH : 90
+            try {
+                if RegExMatch(FileRead(A_ScriptDir "\config\OLED Engine.presets.ini", "UTF-8"), "m)^BrowserDimFallbackH=(\d+)", &m)
+                    old := m[1]
+            }
+            ZoneDimming.FallbackHeightPx := IsInteger(old) ? Max(20, Min(400, Integer(old))) : 90
         }
                ZoneDimming.BrowserSideL := ZoneDimming._LoadSideSection(ini, "PerBrowserSideLeftAdj")
         ZoneDimming.BrowserSideR := ZoneDimming._LoadSideSection(ini, "PerBrowserSideRightAdj")
@@ -697,6 +707,7 @@ static ApplyTheme() {
         rc := Buffer(16, 0)
         DllCall("GetClientRect", "Ptr", lv.Hwnd, "Ptr", rc)
         usable := NumGet(rc, 8, "Int") - DllCall("GetSystemMetrics", "Int", 2, "Int") - 2
+        usable := Floor(usable * 96.0 / A_ScreenDPI)    ; ModifyCol widths are unscaled GUI units, the client rect is in screen pixels
         if (usable < 120) {
             usable := 120
         }
@@ -901,7 +912,7 @@ static _OnToggleChanged(*) {
 
     static _OnSideEdit(*) {
         c := ZoneDimming._Controls
-        if (!IsObject(c) || !c.Has("CmbProc") || !ZoneDimming._DraftSideDim)
+        if (!IsObject(c) || !c.Has("CmbProc") || !ZoneDimming._DraftSideDim || ZoneDimming._Loading)
             return
         proc := ZoneDimming._NormalizeProcName(c["CmbProc"].Text)
         if (proc = "")
@@ -1081,4 +1092,4 @@ static _OnToggleChanged(*) {
         ZoneDimming._DraftSideR        := ZoneDimming._CloneMap(ZoneDimming.BrowserSideR)
         ZoneDimming._IsDirty           := false
     }
-}
+}

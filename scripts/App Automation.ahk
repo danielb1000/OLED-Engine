@@ -5,7 +5,7 @@
 ; ==============================================================================
 
 if !DirExist(A_ScriptDir "\config") {
-    DirCreate(A_ScriptDir "\config")
+    try DirCreate(A_ScriptDir "\config")
 }
 global AutoIniPath           := A_ScriptDir "\config\AutomationConfig.ini"
 global AutoCfg               := Map()
@@ -222,9 +222,6 @@ InitGameAutomation(TargetGui, TabControl, TabName := "Automation") {
 }
 
 ; Call GaApplyAutomation() (or ApplyAutomationChanges()) from the main OLED Engine Apply handler
-GaApplyAutomation() {
-    ApplyAutomationChanges()
-}
 
 ApplyAutomationChanges() {
     global AutoCfg, DraftCfg, AutoUI, HasPendingChanges, IsGameModeActive, PendingAction, PendingTriggerName, ActionDeadline
@@ -234,7 +231,7 @@ ApplyAutomationChanges() {
     }
 
     if AutoUI.Has("EdtDelay") && IsNumber(AutoUI["EdtDelay"].Value) {
-        DraftCfg["ExitDelaySec"] := Max(0, Integer(AutoUI["EdtDelay"].Value))
+        DraftCfg["ExitDelaySec"] := Max(0, Integer(Float(AutoUI["EdtDelay"].Value)))
     }
 
     AutoCfg := Map(
@@ -265,6 +262,11 @@ ApplyAutomationChanges() {
 
     UpdateAutomationControlsState()
     GaLog("Game Automation settings applied.")
+}
+
+; Throws away unsaved Automation tab edits (Cancel / close): the draft goes back to the saved config
+DiscardAutomationDraft() {
+    SyncDraftFromConfig()
 }
 
 SyncDraftFromConfig() {
@@ -515,7 +517,7 @@ UpdateAutomationControlsState() {
 
 OpenNvpiGuidePopup() {
     dark := GaIsDarkMode()
-    Guide := Gui("-DPIScale", "NVPI G-Sync Profile Setup Guide")
+    Guide := Gui(, "NVPI G-Sync Profile Setup Guide")
     try {
         fnTheme := %("ApplyGuiTheme")%
         fnTheme(Guide, dark)
@@ -546,6 +548,7 @@ OpenNvpiGuidePopup() {
     BtnOk := Guide.AddButton("x400 y426 w104 h28 Default", "Got It")
     BtnOk.OnEvent("Click", (*) => Guide.Destroy())
     Guide.OnEvent("Escape", (*) => Guide.Destroy())
+    Guide.OnEvent("Close", (*) => Guide.Destroy())
 
     for c in [t1, t2, t3, tAdmin, BtnOk] {
         GaStyle(c, dark)
@@ -581,13 +584,13 @@ DetectExternalGsyncState(force := false) {
     if WinExist("NVIDIA Profile Inspector") {
         try {
             txt := WinGetText("NVIDIA Profile Inspector")
-            if (txt ~= "i)GSYNC\s*-?\s*Global\s*(Mode|Feature)[^\r\n]*\b(Off|Disabled)\b") {
+            if (txt ~= "i)GSYNC(?:\s*-\s*|\s+)Global\s*(Mode|Feature)[^\r\n]*\b(Off|Disabled)\b") {
                 LiveGsyncState := "Disabled"
                 LastAppliedGsyncState := "OFF"
                 try IniWrite("OFF", AutoIniPath, "State", "LastGsyncState")
                 return "OFF"
             }
-            if (txt ~= "i)GSYNC\s*-?\s*Global\s*(Mode|Feature)[^\r\n]*\b(On|Fullscreen|Windowed)\b") {
+            if (txt ~= "i)GSYNC(?:\s*-\s*|\s+)Global\s*(Mode|Feature)[^\r\n]*\b(On|Fullscreen|Windowed)\b") {
                 LiveGsyncState := "Enabled"
                 LastAppliedGsyncState := "ON"
                 try IniWrite("ON", AutoIniPath, "State", "LastGsyncState")
@@ -701,6 +704,15 @@ RefreshStatusLabels() {
 }
 
 CheckGameAutomation() {
+    static busy := false    ; RunWait / Sleep let timers run: one pass at a time
+    if busy
+        return
+    busy := true
+    try CheckGameAutomationCore()
+    finally busy := false
+}
+
+CheckGameAutomationCore() {
     global AutoCfg, IsGameModeActive, IsManualTestMode, ActiveTriggerGame, PendingAction, PendingTriggerName, ActionDeadline
 
     DismissNvpiImportPopup()
@@ -838,7 +850,7 @@ ExitGameMode(isManual := false) {
 }
 
 ApplyNipProfile(nipPath, targetState := "", cfgOverride := 0) {
-    global AutoCfg, LastAppliedGsyncState, LiveGsyncState, AutoIniPath
+    global AutoCfg, LastAppliedGsyncState, LiveGsyncState, AutoIniPath, NvpiPid
     cfg := IsObject(cfgOverride) ? cfgOverride : AutoCfg
     npi := cfg["NpiExe"]
     if (npi = "" || !FileExist(npi) || nipPath = "" || !FileExist(nipPath)) {
@@ -846,20 +858,28 @@ ApplyNipProfile(nipPath, targetState := "", cfgOverride := 0) {
         GaLog("G-Sync profile NOT applied (missing NVPI exe or .nip file)")
         return false
     }
+    if !IsSafeNvpiLaunch(npi, nipPath) {
+        return false
+    }
 
     SetTimer(DismissNvpiImportPopup, 50)
     ok := true
     try {
-        RunWait('"' npi '" -silentImport "' nipPath '"', , "Hide")
-    } catch {
-        try {
-            RunWait('"' npi '" "' nipPath '"', , "Hide")
-        } catch {
-            ok := false
+        ; RunWait does not throw when the program fails; it returns the exit code
+        code := -1
+        try code := RunWait('"' npi '" -silentImport "' nipPath '"', , "Hide", &NvpiPid)
+        GaLog("NVPI -silentImport finished with exit code " code)
+        if (code != 0) {
+            code := RunWait('"' npi '" "' nipPath '"', , "Hide", &NvpiPid)
+            GaLog("NVPI plain import finished with exit code " code)
         }
+        ok := (code = 0)
+    } catch {
+        ok := false
     }
     DismissNvpiImportPopup()
     SetTimer(DismissNvpiImportPopup, 0)
+    NvpiPid := 0
 
     if (ok && targetState != "") {
         LastAppliedGsyncState := targetState
@@ -870,8 +890,11 @@ ApplyNipProfile(nipPath, targetState := "", cfgOverride := 0) {
 }
 
 DismissNvpiImportPopup() {
+    global NvpiPid
+    if !(IsSet(NvpiPid) && NvpiPid)
+        return
     try {
-        for hwnd in WinGetList("NVIDIA Profile Inspector") {
+        for hwnd in WinGetList("ahk_class #32770 ahk_pid " NvpiPid) {
             txt := ""
             try txt := WinGetText(hwnd)
             if (InStr(txt, "successfully imported") || InStr(txt, "Profile(s)")) {
@@ -881,6 +904,68 @@ DismissNvpiImportPopup() {
                 }
             }
         }
+    }
+}
+
+IsProtectedProcess(name) {
+    static list := Map("system",1, "registry",1, "smss.exe",1, "csrss.exe",1, "wininit.exe",1, "winlogon.exe",1,
+        "services.exe",1, "lsass.exe",1, "svchost.exe",1, "dwm.exe",1, "explorer.exe",1, "fontdrvhost.exe",1,
+        "sihost.exe",1, "taskhostw.exe",1, "ctfmon.exe",1, "conhost.exe",1, "audiodg.exe",1, "spoolsv.exe",1)
+    return list.Has(name)
+}
+
+; True only for a plain path on a lettered drive (no UNC, no relative path, no quotes)
+IsLocalPath(path) {
+    return RegExMatch(path, 'i)^[a-z]:\\[^"<>|*?:\r\n]*$') > 0
+}
+
+IsSafeNvpiLaunch(npi, nipPath) {
+    SplitPath(npi, &npiName)
+    if (!IsLocalPath(npi) || !IsLocalPath(nipPath) || StrLower(npiName) != "nvidiaprofileinspector.exe" || !(nipPath ~= "i)\.nip$")) {
+        GaLog("G-Sync profile NOT applied (the NVPI or .nip path is not allowed)")
+        return false
+    }
+    ; When OLED Engine is elevated, NVPI inherits that, so it must sit where only an administrator can change it
+    if A_IsAdmin {
+        allowed := false
+        for root in [EnvGet("ProgramW6432"), A_ProgramFiles, EnvGet("ProgramFiles(x86)")] {
+            if (root != "" && InStr(npi, root "\") = 1 && !InStr(npi, "\..")) {
+                allowed := true
+            }
+        }
+        if !allowed {
+            GaLog("G-Sync profile NOT applied: while running as Administrator, move nvidiaProfileInspector into Program Files")
+            return false
+        }
+    }
+    return true
+}
+
+; Starts something with the normal (non-admin) rights of the desktop. When OLED Engine is elevated the launch is
+; handed to Explorer. There is deliberately no elevated fallback: if Explorer cannot do it, nothing is started.
+RunAsDesktopUser(path, args := "", dir := "") {
+    try {
+        if !A_IsAdmin {
+            target := InStr(path, "://") ? path : '"' path '"'
+            Run(target (args != "" ? " " args : ""), dir)
+            return true
+        }
+        windows := ComObject("Shell.Application").Windows
+        hwndBuf := Buffer(4, 0)
+        desktop := windows.FindWindowSW(0, 0, 8, ComValue(0x4003, hwndBuf.Ptr), 1)
+        browser := ComObjQuery(desktop, "{4C96BE40-915C-11CF-99D3-00AA004AE837}", "{000214E2-0000-0000-C000-000000000046}")
+        ComCall(15, browser, "Ptr*", &psv := 0)
+        iid := Buffer(16)
+        NumPut("Int64", 0x20400, "Int64", 0x46000000000000C0, iid)
+        try {
+            ComCall(15, psv, "UInt", 0, "Ptr", iid, "Ptr*", &pdisp := 0)
+        } finally {
+            ObjRelease(psv)
+        }
+        ComValue(9, pdisp).Application.ShellExecute(path, args, dir)
+        return true
+    } catch {
+        return false
     }
 }
 
@@ -900,13 +985,17 @@ GetProcessSnapshot() {
     if (hSnap = -1 || !hSnap) {
         return procs
     }
-    pe := Buffer(568, 0)
-    NumPut("UInt", 568, pe, 0)
+    isX64 := (A_PtrSize = 8)
+    peSize := isX64 ? 568 : 556
+    ppidOff := isX64 ? 32 : 24
+    exeOff := isX64 ? 44 : 36
+    pe := Buffer(peSize, 0)
+    NumPut("UInt", peSize, pe, 0)
     if DllCall("Process32FirstW", "Ptr", hSnap, "Ptr", pe.Ptr, "Int") {
         Loop {
             pid  := NumGet(pe, 8, "UInt")
-            ppid := NumGet(pe, 24, "UInt")
-            exe  := StrGet(pe.Ptr + 44, 260, "UTF-16")
+            ppid := NumGet(pe, ppidOff, "UInt")
+            exe  := StrGet(pe.Ptr + exeOff, 260, "UTF-16")
             fullPath := ""
             try fullPath := ProcessGetPath(pid)
             procs.Push({ pid: pid, ppid: ppid, exe: exe, path: fullPath })
@@ -923,21 +1012,52 @@ IsDedicatedAppFolder(dirPath) {
     if (dirPath = "") {
         return false
     }
+    static shared := ""
     norm := StrLower(RTrim(dirPath, "\"))
     parts := StrSplit(norm, "\")
     if (parts.Length < 3) {
         return false
     }
-    if (norm = StrLower(A_WinDir)
-        || norm = StrLower(A_WinDir "\system32")
-        || norm = StrLower(A_WinDir "\syswow64")
-        || norm = StrLower(A_ProgramFiles)
-        || norm = "c:\program files (x86)"
-        || norm = StrLower(EnvGet("LocalAppData"))
-        || norm = StrLower(EnvGet("AppData"))) {
+    if !IsObject(shared) {
+        shared := Map()
+        pf := A_ProgramFiles
+        pf86 := EnvGet("ProgramFiles(x86)")
+        pf64 := EnvGet("ProgramW6432")
+        la := EnvGet("LocalAppData")
+        up := EnvGet("USERPROFILE")
+        for d in [A_WinDir, A_WinDir "\system32", A_WinDir "\syswow64"
+            , pf, pf "\Common Files", pf "\WindowsApps"
+            , pf86, pf86 "\Common Files", pf64, pf64 "\Common Files", pf64 "\WindowsApps"
+            , la, la "\Programs", EnvGet("AppData"), A_AppDataCommon
+            , up, up "\Downloads", A_Desktop, A_DesktopCommon, A_MyDocuments, A_Temp] {
+            d := StrLower(RTrim(d, "\"))
+            if (StrLen(d) < 4 || SubStr(d, 1, 1) = "\") {
+                continue
+            }
+            shared[d] := true
+        }
+    }
+    if shared.Has(norm) {
         return false
     }
     return true
+}
+
+GetProcessCreateTime(pid) {
+    hProc := DllCall("OpenProcess", "UInt", 0x1000, "Int", 0, "UInt", pid, "Ptr")
+    if !hProc {
+        return 0
+    }
+    ft := Buffer(32, 0)
+    ok := DllCall("GetProcessTimes", "Ptr", hProc, "Ptr", ft.Ptr, "Ptr", ft.Ptr + 8, "Ptr", ft.Ptr + 16, "Ptr", ft.Ptr + 24, "Int")
+    DllCall("CloseHandle", "Ptr", hProc)
+    return ok ? NumGet(ft, 0, "Int64") : 0
+}
+
+IsGenuineChildProcess(pid, ppid) {
+    childStart := GetProcessCreateTime(pid)
+    parentStart := GetProcessCreateTime(ppid)
+    return childStart && parentStart && childStart >= parentStart
 }
 
 SuspendAppsForGame(gameExe, cfgOverride := 0) {
@@ -956,6 +1076,10 @@ SuspendAppsForGame(gameExe, cfgOverride := 0) {
             continue
         }
         targetLow := StrLower(cleanExe)
+        if IsProtectedProcess(targetLow) {
+            GaLog("Not closing a Windows system process: " cleanExe)
+            continue
+        }
 
         seedPids := Map()
         launchPath := ""
@@ -978,8 +1102,9 @@ SuspendAppsForGame(gameExe, cfgOverride := 0) {
        launchArgs := ""
         try {
             wmi := ComObjGet("winmgmts:")
-            for proc in wmi.ExecQuery("SELECT ProcessId, CommandLine FROM Win32_Process WHERE Name = '" StrReplace(cleanExe, "'", "\'") "'") {
-                if (seedPids.Has(Integer(proc.ProcessId)) && proc.CommandLine) {
+            for seed, _ in seedPids {
+              for proc in wmi.ExecQuery("SELECT CommandLine FROM Win32_Process WHERE ProcessId = " Integer(seed)) {
+                if proc.CommandLine {
                     cmdLine := Trim(proc.CommandLine)
                     if (SubStr(cmdLine, 1, 1) = '"') {
                         endQuote := InStr(cmdLine, '"', , 2)
@@ -994,6 +1119,9 @@ SuspendAppsForGame(gameExe, cfgOverride := 0) {
                     break
                 }
             }
+              if (launchArgs != "")
+                  break
+              }
         }
 
         ; Store executable path, arguments & working directory BEFORE terminating processes so ExitGameMode can reliably reopen it
@@ -1014,7 +1142,7 @@ SuspendAppsForGame(gameExe, cfgOverride := 0) {
         while added {
             added := false
             for p in snap {
-                if (!killPids.Has(p.pid) && killPids.Has(p.ppid)) {
+                if (!killPids.Has(p.pid) && killPids.Has(p.ppid) && IsGenuineChildProcess(p.pid, p.ppid)) {
                     killPids[p.pid] := true
                     added := true
                 }
@@ -1040,6 +1168,21 @@ SuspendAppsForGame(gameExe, cfgOverride := 0) {
         Sleep(250)
 
         ; Force-terminate all remaining seed + linked processes
+        own := DllCall("GetCurrentProcessId")
+        selfPath := StrLower(A_IsCompiled ? A_ScriptFullPath : A_AhkPath)
+        ; The trigger games themselves must never be swept up as "children" or "same-folder helpers" of an app being closed
+        gameExes := Map(StrLower(Trim(gameExe)), true)
+        try {
+            sweepCfg := IsObject(cfgOverride) ? cfgOverride : AutoCfg
+            for tg in sweepCfg["TriggerGames"] {
+                gameExes[StrLower(Trim(tg))] := true
+            }
+        }
+        for p in snap {
+            if ((p.pid = own || IsProtectedProcess(StrLower(p.exe)) || gameExes.Has(StrLower(p.exe)) || (p.path != "" && StrLower(p.path) = selfPath)) && killPids.Has(p.pid)) {
+                killPids.Delete(p.pid)
+            }
+        }
         for pid, _ in killPids {
             if ProcessExist(pid) {
                 try ProcessClose(pid)
@@ -1048,7 +1191,7 @@ SuspendAppsForGame(gameExe, cfgOverride := 0) {
         Sleep(100)
         for pid, _ in killPids {
             if ProcessExist(pid) {
-                try RunWait('taskkill /F /T /PID ' pid, , "Hide")
+                try RunWait('"' A_WinDir '\System32\taskkill.exe" /F /PID ' Integer(pid), , "Hide")
             }
         }
     }
@@ -1063,16 +1206,15 @@ ResumeSuspendedApps() {
         if ProcessExist(info.exe) {
             continue
         }
-        launched := false
-       if (info.path != "" && FileExist(info.path)) {
-            cmd := '"' info.path '"' (info.HasOwnProp("args") && info.args != "" ? " " info.args : "")
-            try {
-                Run(cmd, (info.workDir != "" && DirExist(info.workDir)) ? info.workDir : "")
-                launched := true
+        ; Only the exact path recorded before closing is reopened, never a bare exe name
+        if (info.path != "" && IsLocalPath(info.path) && FileExist(info.path)) {
+            args := info.HasOwnProp("args") ? info.args : ""
+            dir := (info.workDir != "" && DirExist(info.workDir)) ? info.workDir : ""
+            if !RunAsDesktopUser(info.path, args, dir) {
+                GaLog("Could not reopen " info.exe)
             }
-        }
-        if !launched {
-            try Run(info.exe)
+        } else {
+            GaLog("Not reopened (no usable path was recorded): " info.exe)
         }
         Sleep(150)
     }
@@ -1082,9 +1224,6 @@ ResumeSuspendedApps() {
 ; ==============================================================================
 ; HELPER HOOKS FOR GENERAL TAB & AUTO-DIMMING
 ; ==============================================================================
-GaOpenProcessPickerCallback(onPickedFn) {
-    OpenProcessPicker("", onPickedFn)
-}
 
 GaIsTriggerGameRunning() {
     global AutoCfg
@@ -1099,17 +1238,6 @@ GaIsTriggerGameRunning() {
     return false
 }
 
-GaShouldSkipDimming(compGamesArray := []) {
-    if GaIsTriggerGameRunning() {
-        return true
-    }
-    for gameExe in compGamesArray {
-        if (gameExe != "" && ProcessExist(gameExe)) {
-            return true
-        }
-    }
-    return false
-}
 
 ; ==============================================================================
 ; LIVE RUNNING PROCESS PICKER MODAL (ALWAYS-DARK FILTER + FULL HOVER TOOLTIPS)
@@ -1141,7 +1269,7 @@ OpenProcessPicker(targetKey, customCallback := 0) {
 
     isMultiCheck := (targetKey = "CloseApps")
     dark := GaIsDarkMode()
-    Picker := Gui("+AlwaysOnTop -DPIScale", isMultiCheck ? "Select Apps to Close / Reopen (Check Multiple)" : "Select Running Process")
+    Picker := Gui("+AlwaysOnTop", isMultiCheck ? "Select Apps to Close / Reopen (Check Multiple)" : "Select Running Process")
     try {
         fnTheme := %("ApplyGuiTheme")%
         fnTheme(Picker, dark)
@@ -1151,8 +1279,8 @@ OpenProcessPicker(targetKey, customCallback := 0) {
     Picker.MarginX := 16
     Picker.MarginY := 14
 
-    lblFilter := Picker.AddText("x16 y18 w44 h20 +0x100 -Wrap cFFFFFF", "Filter")
-    EdtSearch := Picker.AddEdit("x62 y14 w384 h24 -Multi cFFFFFF Background1E1E1E")
+    lblFilter := Picker.AddText("x16 y18 w44 h20 +0x100 -Wrap" (dark ? " cFFFFFF" : ""), "Filter")
+    EdtSearch := Picker.AddEdit("x62 y14 w384 h24 -Multi" (dark ? " cFFFFFF Background1E1E1E" : ""))
     lvOpts    := isMultiCheck ? "x16 y46 w430 h290 Checked Grid" : "x16 y46 w430 h290 -Multi Grid"
     LvProcs   := Picker.AddListView(lvOpts, ["Process (.exe)", "Window Title / Path"])
     LvProcs.ModifyCol(1, 175)
@@ -1203,6 +1331,9 @@ OpenProcessPicker(targetKey, customCallback := 0) {
     Picker.Show("Center")
 }
 GaLockDarkSearchBox(guiObj, lblCtrl, editCtrl) {
+    if !GaIsDarkMode() {
+        return    ; Light Mode keeps the normal colours
+    }
     try {
         guiObj.BackColor := "141414"
     }
@@ -1408,6 +1539,7 @@ AddExeToConfigList(targetKey, exeName) {
         }
         if AutoUI.Has("LbGames") {
             try AutoUI["LbGames"].Add([exeName])
+            try AutoUI["LbGames"].Choose(exeName)    ; select the new game (the list is sorted, so choose it by its text)
         }
         SetActiveGameEditor(exeName)
         MarkAutomationDirty()
@@ -1549,7 +1681,7 @@ OnDelayChanged(ctrl, *) {
     if (ctrl.Value = "" || !IsNumber(ctrl.Value)) {
         return
     }
-    DraftCfg["ExitDelaySec"] := Max(0, Integer(ctrl.Value))
+    DraftCfg["ExitDelaySec"] := Max(0, Integer(Float(ctrl.Value)))
     MarkAutomationDirty()
 }
 
@@ -1658,10 +1790,14 @@ GaPlaceStatusIcon(shown := unset) {
     try {
         st := AutoUI["TxtStatus"]
         st.GetPos(&tx, &ty, &tw, &th)
-        textW := GaMeasureText(st, st.Text)
+        textW := Round(GaMeasureText(st, st.Text) * 96 / A_ScreenDPI)    ; measured in screen pixels; GetPos / Move use unscaled GUI units
         align := WinGetStyle("ahk_id " st.Hwnd) & 3    ; SS_LEFT 0, SS_CENTER 1, SS_RIGHT 2
         textLeft := (align = 2) ? (tx + tw - textW) : (align = 1) ? (tx + (tw - textW) // 2) : tx
-        iconX := Min(textLeft + textW + 6, tx + tw - 22)    ; 6 px gap, never past the right edge of the label
+        if (align = 2) {
+            iconX := Max(tx, textLeft - 28)    ; right-aligned text: the badge sits to the LEFT of it, so it never covers the last letters
+        } else {
+            iconX := Min(textLeft + textW + 6, tx + tw - 22)    ; 6 px gap, never past the right edge of the label
+        }
         AutoUI["PicGame"].Move(iconX, ty + (th - 22) // 2)    ; vertically centred on the text line
     }
 }
@@ -1735,7 +1871,7 @@ GaResolveGameExePath(exeName) {
     if pid {
         try path := ProcessGetPath(pid)
     }
-    if (path != "" && FileExist(path)) {
+    if (IsLocalPath(path) && FileExist(path)) {
         if (!GaIconPathMem.Has(key) || GaIconPathMem[key] != path) {
             GaIconPathMem[key] := path
             try IniWrite(path, AutoIniPath, "IconPaths", key)
@@ -1748,7 +1884,7 @@ GaResolveGameExePath(exeName) {
         GaIconPathMem[key] := saved
     }
     saved := GaIconPathMem[key]
-    return (saved != "" && FileExist(saved)) ? saved : ""
+    return (IsLocalPath(saved) && FileExist(saved)) ? saved : ""
 }
 
 GaJoinArray(arr, delim) {
@@ -1919,7 +2055,12 @@ GaGsyncBadgeBitmap(state, bgRgb) {
     DllCall("gdiplus\GdipDeleteGraphics", "Ptr", gfx)
     DllCall("gdiplus\GdipDisposeImage", "Ptr", bmp)
     if hbm {
+        if (cache.Count >= 64) {    ; countdown badges add one bitmap per second value: keep the cache bounded
+            for , old in cache
+                DllCall("DeleteObject", "Ptr", old)
+            cache.Clear()
+        }
         cache[key] := hbm
     }
     return hbm
-}
+}

@@ -17,6 +17,12 @@
 ;       Keep it the LAST include in OLED_Engine.ahk so they run after the start-up block, as before.
 ; ==============================================================================
 
+; Hotkeys for Monitors 6 and up
+MoreMonitorHotkeys() {
+    static m := Map()
+    return m
+}
+
 GetMonitorHotkeyVar(monIdx) {
     global Mon1_Hotkey, Mon2_Hotkey, Mon3_Hotkey, Mon4_Hotkey, Mon5_Hotkey
     switch monIdx {
@@ -25,7 +31,7 @@ GetMonitorHotkeyVar(monIdx) {
         case 3: return Mon3_Hotkey
         case 4: return Mon4_Hotkey
         case 5: return Mon5_Hotkey
-        default: return ""
+        default: return MoreMonitorHotkeys().Get(monIdx, "")
     }
 }
 
@@ -38,6 +44,7 @@ SetMonitorHotkeyVar(monIdx, hkStr) {
         case 3: Mon3_Hotkey := cleanHk
         case 4: Mon4_Hotkey := cleanHk
         case 5: Mon5_Hotkey := cleanHk
+        default: MoreMonitorHotkeys()[monIdx] := cleanHk
     }
 }
 
@@ -72,9 +79,9 @@ FormatHotkeyForDisplay(hkStr) {
         return ""
     }
     s := hkStr
+    s := StrReplace(s, "+", "Shift+")
     s := StrReplace(s, "^", "Ctrl+")
     s := StrReplace(s, "!", "Alt+")
-    s := StrReplace(s, "+", "Shift+")
     s := StrReplace(s, "#", "Win+")
     return s
 }
@@ -154,9 +161,6 @@ RegisterAllMonitorHotkeys() {
     }
 }
 
-MakeMonitorHotkeyCallback(monIdx) {
-    return (*) => HandleMonitorHotkeyAction(monIdx)
-}
 
 HandleMonitorHotkeyAction(monIdx) {
     global lastMonitorHotkeyTick
@@ -175,11 +179,11 @@ HandleMonitorHotkeyAction(monIdx) {
 ; True while this monitor is dimmed or blacked out (manually or by idle)
 IsMonitorDimmedNow(monIdx) {
     global isManualBlackoutOn, isManualPrimaryDimOn, isAutoPrimaryDimmed
-    global isManualExtraDimOn, isAutoExtraDimmed, manualExtraMonSet
+    global isManualExtraDimOn, extraMonDimmedSet, manualExtraMonSet
     if (monIdx = MonitorGetPrimary()) {
         return !!(isManualBlackoutOn || isManualPrimaryDimOn || isAutoPrimaryDimmed)
     }
-    return !!(isManualExtraDimOn || isAutoExtraDimmed || manualExtraMonSet.Has(monIdx))
+    return !!(isManualExtraDimOn || extraMonDimmedSet.Has(monIdx) || manualExtraMonSet.Has(monIdx))
 }
 
 MakeMonitorGroupCallback(grp) {
@@ -348,13 +352,21 @@ PeekKeyWatch() {
 }
 
 PeekBegin() {
+    prevCrit := Critical("On")
+    try {
+        PeekBeginCore()
+    } finally {
+        Critical(prevCrit)
+    }
+}
+
+PeekBeginCore() {
     global isPeekActive, peekBypass, peekSavedPrimary, peekSavedExtra, peekSavedExtraState, peekSavedPriState, lastMonitorHotkeyTick
     global targetPrimaryAlpha, currentPrimaryAlpha, targetExtraAlpha, currentExtraAlpha
     global isManualBlackoutOn, isManualPrimaryDimOn, isAutoPrimaryDimmed, primaryPreDimAlpha, primaryAutoDimTick
     global isManualExtraDimOn, isAutoExtraDimmed, manualExtraMonSet, extraMonDimmedSet, extraMonPreDimSet
     global extraMonLastActiveTick, lastPrimaryActiveTick, lastPrimaryRealInputTick, lastExtraActiveTick
 
-    Critical "On"    ; no timer may run between the snapshot and the flag
      peekSavedPriState := {
         blackout: isManualBlackoutOn,   manualDim: isManualPrimaryDimOn,   autoDim: isAutoPrimaryDimmed,
         preDim: (IsSet(primaryPreDimAlpha) ? primaryPreDimAlpha : 0),
@@ -371,8 +383,11 @@ PeekBegin() {
         preSet:    extraMonPreDimSet.Clone(),
         ticks:     extraMonLastActiveTick.Clone()
     }
-    peekSavedPrimary := Max(targetPrimaryAlpha, currentPrimaryAlpha)
-    hasExtraDim := (targetExtraAlpha > 0) || (currentExtraAlpha > 0)
+    ; [fix] Only remember an alpha when something is really meant to be dimmed. A fade-out that is still running (target 0, current still
+    ; falling) must not be saved, or releasing Peek would bring that half-faded overlay back.
+    priWantsDim := isManualBlackoutOn || isManualPrimaryDimOn || isAutoPrimaryDimmed || (primaryPreDimAlpha > 0) || (targetPrimaryAlpha > 0)
+    peekSavedPrimary := priWantsDim ? Max(targetPrimaryAlpha, currentPrimaryAlpha) : 0
+    hasExtraDim := (targetExtraAlpha > 0)
         || isManualExtraDimOn || isAutoExtraDimmed
         || (manualExtraMonSet.Count > 0) || (extraMonDimmedSet.Count > 0) || (extraMonPreDimSet.Count > 0)
     peekSavedExtra := hasExtraDim ? Max(targetExtraAlpha, currentExtraAlpha, GetActiveExtraDimAlpha()) : 0
@@ -394,7 +409,39 @@ PeekBegin() {
     UpdateCursorVisibility()
 }
 
+; Drops a held Peek WITHOUT putting the saved dim state back. For events that change what should be dimmed anyway
+; (Windows lock, a monitor being unplugged, the primary monitor changing): the caller re-applies the overlays from the live flags.
+CancelPeekState() {
+    global isPeekActive, peekBypass, peekSavedPrimary, peekSavedExtra, peekSavedExtraState, peekSavedPriState, lastMonitorHotkeyTick
+    if !isPeekActive {
+        return
+    }
+    prevCrit := Critical("On")
+    try {
+        SetTimer(PeekKeyWatch, 0)
+        isPeekActive := false
+        peekBypass := false
+        peekSavedPrimary := 0
+        peekSavedExtra := 0
+        peekSavedPriState := ""
+        peekSavedExtraState := ""
+        lastMonitorHotkeyTick := A_TickCount
+        DebugLogEvent("Peek: cancelled (lock / display change)")
+    } finally {
+        Critical(prevCrit)
+    }
+}
+
 PeekEnd() {
+    prevCrit := Critical("On")
+    try {
+        PeekEndCore()
+    } finally {
+        Critical(prevCrit)
+    }
+}
+
+PeekEndCore() {
     global isPeekActive, peekBypass, peekSavedPrimary, peekSavedExtra, peekSavedExtraState, peekSavedPriState, lastMonitorHotkeyTick
     global isManualBlackoutOn, isManualPrimaryDimOn, isAutoPrimaryDimmed, primaryPreDimAlpha, primaryAutoDimTick
     global isManualExtraDimOn, isAutoExtraDimmed, manualExtraMonSet, extraMonDimmedSet, extraMonPreDimSet
@@ -403,7 +450,6 @@ PeekEnd() {
     if !isPeekActive {
         return
     }
-     Critical "On"
     SetTimer(PeekKeyWatch, 0)
     lastMonitorHotkeyTick := A_TickCount
 
@@ -446,6 +492,7 @@ PeekEnd() {
     UpdateCursorVisibility()
 
     ; Resync idle baselines before re-enabling idle/wake checks so releasing Peek never counts as wake input
+    ClickLatch(&peekLatchL, &peekLatchR)    ; discard clicks made during Peek (the latch bit is system-wide and FastWakePoll only clears it when dimming starts)
     CheckIdleActivity(true)
     FastWakePoll(true)
     isPeekActive := false

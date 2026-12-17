@@ -109,7 +109,7 @@ BuildGeneralTab(g, tabs, lay, iconsTabIdx) {
     trayDraftRef     := draftTrayItems
     trayRefreshFn    := refreshTrayListView
 
-    lvTray.OnNotify(-108, OnLvBeginDrag)
+    lvTray.OnNotify(-109, OnLvBeginDrag)
     lvTray.OnNotify(-12, OnLvCustomDraw)
 
     btnTrayUp.OnEvent("Click", (*) => (
@@ -251,6 +251,13 @@ HitTestTrayListViewRow() {
     NumPut("Int", py, hitBuf, 4)
     row := DllCall("SendMessage", "Ptr", trayListViewCtrl.Hwnd, "UInt", 0x1012, "Ptr", 0, "Ptr", hitBuf.Ptr, "Int") + 1
     if (row < 1) {
+        ; The pointer is not on any row. Below the last row means "move to the end", anything else (above the first row) means "move to the top"
+        rcLast := Buffer(16, 0)
+        NumPut("Int", 0, rcLast, 0)    ; LVIR_BOUNDS
+        if (DllCall("SendMessage", "Ptr", trayListViewCtrl.Hwnd, "UInt", 0x100E, "Ptr", trayDraftRef.Length - 1, "Ptr", rcLast.Ptr, "Int")
+            && py >= NumGet(rcLast, 12, "Int")) {
+            return trayDraftRef.Length
+        }
         return 1
     }
     if (row > trayDraftRef.Length) {
@@ -266,7 +273,7 @@ SetTrayDropHighlight(row) {
     }
     if (dragTrayHighlightRow >= 1) {
         lvItemClear := Buffer(A_PtrSize * 9 + 16, 0)
-        NumPut("UInt", 0x0008, lvItemClear, 12)
+        NumPut("UInt", 0, lvItemClear, 12)
         NumPut("UInt", 0x0008, lvItemClear, 16)
         DllCall("SendMessage", "Ptr", trayListViewCtrl.Hwnd, "UInt", 0x102B, "Ptr", dragTrayHighlightRow - 1, "Ptr", lvItemClear.Ptr)
     }
@@ -302,11 +309,11 @@ OnLeftButtonUp(wParam, lParam, msg, hwnd) {
     if !isDraggingTrayRow {
         return
     }
+    isDraggingTrayRow := false    ; before ReleaseCapture, so OnTrayCaptureLost ignores our own release
     DllCall("ReleaseCapture")
     targetRow := HitTestTrayListViewRow()
     SetTrayDropHighlight(0)
 
-    isDraggingTrayRow := false
     srcRow := dragTraySourceRow
     dragTraySourceRow := 0
 
@@ -321,6 +328,16 @@ OnLeftButtonUp(wParam, lParam, msg, hwnd) {
         }
         MarkSettingsDirty()
     }
+}
+
+; Alt+Tab, a popup etc. can take the mouse capture mid-drag: drop the drag instead of leaving it stuck
+OnTrayCaptureLost(wParam, lParam, msg, hwnd) {
+    global isDraggingTrayRow, dragTraySourceRow
+    if !isDraggingTrayRow
+        return
+    isDraggingTrayRow := false
+    dragTraySourceRow := 0
+    SetTrayDropHighlight(0)
 }
 
 GetTrayItemDisplayName(id) {

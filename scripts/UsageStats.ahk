@@ -83,7 +83,7 @@ class UsageStats {
     }
 
     static _AddDays(ymd, n) {
-        return FormatTime(DateAdd(ymd "000000", n, "Days"), "yyyyMMdd")
+        return SubStr(DateAdd(ymd "000000", n, "Days"), 1, 8)    ; DateAdd is always Gregorian; FormatTime follows the Windows calendar
     }
 
     ; Makes sure the in-memory bucket belongs to today (loads what was saved earlier today after a restart,
@@ -103,7 +103,7 @@ class UsageStats {
         for mon, b in old {
             nb := UsageStats._NewBucket()
             nb.was := b.was    ; keep the running state across midnight, so no false trigger / wake is counted
-            nb.cur := b.cur
+            nb.cur := 0    ; the running streak is closed with the day; a streak must not be counted twice
             UsageStats._Mons[mon] := nb
         }
         UsageStats._Ref := 0
@@ -151,8 +151,8 @@ class UsageStats {
             }
             IniWrite(UsageStats._Ref, ini, day, "Refreshes")
             IniWrite(UsageStats._RefMs, ini, day, "RefreshMs")
+            UsageStats._Dirty := false    ; stays set if a write failed, so it is retried
         }
-        UsageStats._Dirty := false
     }
 
     ; Old days are dropped (once per start)
@@ -369,7 +369,7 @@ class UsageStats {
             }
         }
 
-        g := Gui("+AlwaysOnTop +ToolWindow -MinimizeBox -DPIScale", "Weekly Report")
+        g := Gui("+AlwaysOnTop +ToolWindow -MinimizeBox", "Weekly Report")
         ApplyGuiTheme(g, dark)
         g.MarginX := 16
         g.MarginY := 14
@@ -687,7 +687,7 @@ class UsageStats {
 
         PX := UsageStats._PX, PY := UsageStats._PY, PW := UsageStats._PW, PH := UsageStats._PH
         gridCol := dark ? "3A3D45" : "CDD1D9"
-        g := Gui("+AlwaysOnTop +ToolWindow -MinimizeBox -DPIScale", "Usage Charts")
+        g := Gui("+AlwaysOnTop +ToolWindow -MinimizeBox", "Usage Charts")
         ApplyGuiTheme(g, dark)
         g.MarginX := 16
         g.MarginY := 14
@@ -844,7 +844,7 @@ class UsageStats {
             return { s: UsageStats._AddDays(today, -29), e: today }
         } else if (idx = 6) {
             s := SubStr(today, 1, 6) "01"
-            nextFirst := FormatTime(DateAdd(s "000000", 32, "Days"), "yyyyMM") "01"
+            nextFirst := SubStr(DateAdd(s "000000", 32, "Days"), 1, 6) "01"
             return { s: s, e: UsageStats._AddDays(nextFirst, -1) }
         } else if (idx = 7) {
             e := UsageStats._AddDays(SubStr(today, 1, 6) "01", -1)
@@ -1324,4 +1324,4 @@ class UsageStats {
         f.Close()
         return n
     }
-}
+}

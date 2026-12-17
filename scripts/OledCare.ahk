@@ -89,21 +89,26 @@ DispatchRefreshReminderAlert() {
 }
 
 LoadOledCareState() {
+    global MAX_MONITORS
     global CareStateIniPath, oledActiveMsSinceRefresh, primaryDimmedMs, primaryUndimmedMs, secondaryDimmedMs, secondaryUndimmedMs
     global primaryWakeCount, secondaryWakeCount, primaryDimBlackoutTriggers, secondaryDimBlackoutTriggers
-    try {
-        oledActiveMsSinceRefresh     := Integer(IniRead(CareStateIniPath, "Care", "ActiveMsSinceRefresh", "0"))
-        primaryDimmedMs              := Integer(IniRead(CareStateIniPath, "Stats", "PrimaryDimmedMs", "0"))
-        primaryUndimmedMs            := Integer(IniRead(CareStateIniPath, "Stats", "PrimaryUndimmedMs", "0"))
-        secondaryDimmedMs            := Integer(IniRead(CareStateIniPath, "Stats", "SecondaryDimmedMs", "0"))
-        secondaryUndimmedMs          := Integer(IniRead(CareStateIniPath, "Stats", "SecondaryUndimmedMs", "0"))
-        primaryWakeCount             := Integer(IniRead(CareStateIniPath, "Stats", "PrimaryWakeCount", "0"))
-        secondaryWakeCount           := Integer(IniRead(CareStateIniPath, "Stats", "SecondaryWakeCount", "0"))
-        primaryDimBlackoutTriggers   := Integer(IniRead(CareStateIniPath, "Stats", "PrimaryDimBlackoutTriggers", "0"))
-        secondaryDimBlackoutTriggers := Integer(IniRead(CareStateIniPath, "Stats", "SecondaryDimBlackoutTriggers", "0"))
+    ; Every value is read on its own: one blank or damaged key only loses that one number, not the ones after it
+    ReadCareInt(section, key) {
+        v := ""
+        try v := IniRead(CareStateIniPath, section, key, "0")
+        return IsInteger(v) ? Integer(v) : 0
     }
+    oledActiveMsSinceRefresh     := ReadCareInt("Care", "ActiveMsSinceRefresh")
+    primaryDimmedMs              := ReadCareInt("Stats", "PrimaryDimmedMs")
+    primaryUndimmedMs            := ReadCareInt("Stats", "PrimaryUndimmedMs")
+    secondaryDimmedMs            := ReadCareInt("Stats", "SecondaryDimmedMs")
+    secondaryUndimmedMs          := ReadCareInt("Stats", "SecondaryUndimmedMs")
+    primaryWakeCount             := ReadCareInt("Stats", "PrimaryWakeCount")
+    secondaryWakeCount           := ReadCareInt("Stats", "SecondaryWakeCount")
+    primaryDimBlackoutTriggers   := ReadCareInt("Stats", "PrimaryDimBlackoutTriggers")
+    secondaryDimBlackoutTriggers := ReadCareInt("Stats", "SecondaryDimBlackoutTriggers")
     ; per-monitor stats for the extra monitors (Stats tab shows one row each)
-    Loop 5 {
+    Loop MAX_MONITORS {
         i := A_Index
         try {
             d := Integer(IniRead(CareStateIniPath, "Stats", "Mon" i "DimmedMs", "0"))
@@ -147,6 +152,10 @@ IsExtraMonDimmedNow(i) {
 }
 
 SaveOledCareState() {
+    global SkipCareSave
+    if (IsSet(SkipCareSave) && SkipCareSave) {
+        return    ; a backup was just restored: do not overwrite it on reload
+    }
     global CareStateIniPath, oledActiveMsSinceRefresh, primaryDimmedMs, primaryUndimmedMs, secondaryDimmedMs, secondaryUndimmedMs
     global primaryWakeCount, secondaryWakeCount, primaryDimBlackoutTriggers, secondaryDimBlackoutTriggers
     try {
@@ -257,7 +266,7 @@ TickOledCare() {
     global primaryWakeCount, secondaryWakeCount, primaryDimBlackoutTriggers, secondaryDimBlackoutTriggers
     global wasPrimaryDimOrBlackoutStat, wasSecondaryDimStat
     global isManualBlackoutOn, isManualPrimaryDimOn, isAutoPrimaryDimmed, currentPrimaryAlpha
-    global isAutoExtraDimmed, isManualExtraDimOn, currentExtraAlpha, manualExtraMonSet
+    global isAutoExtraDimmed, isManualExtraDimOn, currentExtraAlpha, manualExtraMonSet, longIdleDdcOff
     global OLED_Refresh_Reminder_Enabled, lastRefreshPromptTick, pendingRefreshReminder, isSessionLocked
     static saveTickCounter := 0
 
@@ -282,8 +291,9 @@ TickOledCare() {
 
        if isPrimaryDimOrBlackoutNow {
         primaryDimmedMs += delta
-        if !isManualBlackoutOn {
-            oledActiveMsSinceRefresh += delta    ; dim keeps counting, blackout pauses
+        blackedOut := isManualBlackoutOn || currentPrimaryAlpha >= 255 || longIdleDdcOff.Has(MonitorGetPrimary())
+        if !blackedOut {
+            oledActiveMsSinceRefresh += delta    ; dim keeps counting, blackout / screen off pauses
         }
     } else {
         primaryUndimmedMs += delta
@@ -375,6 +385,7 @@ BuildOledCareTab(g, tabs, lay, careTabIdx, priIdx) {
     StyleControlTheme(chkDeskHide, UI_Dark_Mode)
     chkCursorHide := g.AddCheckbox("x" (42 + (lay.iw - 156) // 2) " y72 w" ((lay.iw - 156) // 2) " Checked" Cursor_Hide_Enabled, "Hide cursor on idle")
     StyleControlTheme(chkCursorHide, UI_Dark_Mode)
+    global CursorHideChkCtrl
     CursorHideChkCtrl := chkCursorHide
    RegisterTip(chkDeskHide, "Hides the mouse cursor and desktop icons when idle. Press Ctrl+Alt+C anytime to bring the cursor back.")
 
@@ -687,6 +698,7 @@ BuildStatsTab(g, tabs, lay, statsTabIdx, priInfo, monCount, extraIndices, extraS
 
    boxDbg := AddSectionBox(g, lay.bx, 326 + statDy, lay.bw, 120, "Debug Telemetry Log", UI_Dark_Mode)
     chkDebugLog := g.AddCheckbox("x42 y" (348 + statDy) " w276 Checked" Debug_Log_Enabled, "Write debug telemetry log")
+    global DebugLogChkCtrl
     DebugLogChkCtrl := chkDebugLog
     StyleControlTheme(chkDebugLog, UI_Dark_Mode)
     RegisterTip(chkDebugLog, "Appends state, display mode, session lock, and dim/wake events to the configured log file.")
@@ -794,7 +806,7 @@ ShowRefreshReminderPopup() {
     }
 
     area := GetSafePopupMonitorWorkArea(OLED_Refresh_Popup_Monitor)
-    g := Gui("+AlwaysOnTop +ToolWindow -MinimizeBox -DPIScale", "! Pixel Refresh Reminder")
+    g := Gui("+AlwaysOnTop +ToolWindow -MinimizeBox", "! Pixel Refresh Reminder")
     ApplyGuiTheme(g, UI_Dark_Mode)
     g.MarginX := 16
     g.MarginY := 14
@@ -920,7 +932,7 @@ ShowOledCareStatus(*) {
     priIdx := MonitorGetPrimary()
     priInfo := GetMonitorHoverInfo(priIdx)
 
-    g := Gui("+AlwaysOnTop +ToolWindow -MinimizeBox -DPIScale", "Stats")
+    g := Gui("+AlwaysOnTop +ToolWindow -MinimizeBox", "Stats")
     ApplyGuiTheme(g, UI_Dark_Mode)
     g.MarginX := 16
     g.MarginY := 14
@@ -1269,7 +1281,7 @@ UpdateTrayRefreshVisuals(force := false) {
         try {
             newIcon := (st.state = 0 && dimState = 0) ? hMinimalMonitorIcon : CreateMinimalistMonitorIcon(st.state, dimState)
             if newIcon {
-                TraySetIcon("HICON:" newIcon)
+                TraySetIcon("HICON:*" newIcon)
                 if (hActiveTrayIcon && hActiveTrayIcon != hMinimalMonitorIcon) {
                     try DllCall("DestroyIcon", "Ptr", hActiveTrayIcon)
                 }
@@ -1495,4 +1507,4 @@ ApplyWindowMonitorIcon(hwnd) {
         DllCall("SendMessage", "Ptr", hwnd, "UInt", 0x0080, "Ptr", 0, "Ptr", hMinimalMonitorIcon)
         DllCall("SendMessage", "Ptr", hwnd, "UInt", 0x0080, "Ptr", 1, "Ptr", hMinimalMonitorIcon)
     }
-}
+}

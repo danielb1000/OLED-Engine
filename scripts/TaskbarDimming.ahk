@@ -112,16 +112,16 @@ class TaskbarDimming {
         try {
             this.Enabled := (IniRead(IniPath, "TaskbarDim", "Enabled", "0") = "1")
             p := IniRead(IniPath, "TaskbarDim", "Percent", "60")
-            this.Percent := IsNumber(p) ? Max(0, Min(100, Integer(p))) : 60
+            this.Percent := IsNumber(p) ? Max(0, Min(100, Integer(Float(p)))) : 60
             m := Trim(IniRead(IniPath, "TaskbarDim", "Monitors", "all"))
             this.Monitors := (m = "") ? "all" : m
             sty := StrLower(Trim(IniRead(IniPath, "TaskbarDim", "Style", "transparent")))
             this.Style := (sty = "darken") ? "darken" : "transparent"
             this.NoHoverUndim := (IniRead(IniPath, "TaskbarDim", "NoHoverUndim", "0") = "1")
             d := IniRead(IniPath, "TaskbarDim", "HoverDelayMs", String(this.HOVER_RELEASE_MS))
-            this.HoverDelayMs := IsNumber(d) ? Max(0, Min(this.MAX_HOVER_DELAY_MS, Integer(d))) : this.HOVER_RELEASE_MS
+            this.HoverDelayMs := IsNumber(d) ? Max(0, Min(this.MAX_HOVER_DELAY_MS, Integer(Float(d)))) : this.HOVER_RELEASE_MS
             f := IniRead(IniPath, "TaskbarDim", "FadeInMs", String(this.FADE_IN_MS))
-            this.FadeInMs := IsNumber(f) ? Max(0, Min(this.MAX_FADE_IN_MS, Integer(f))) : this.FADE_IN_MS
+            this.FadeInMs := IsNumber(f) ? Max(0, Min(this.MAX_FADE_IN_MS, Integer(Float(f)))) : this.FADE_IN_MS
         }
     }
 
@@ -825,4 +825,13 @@ class TaskbarDimming {
             this.DestroyState(hwnd)
         }
     }
+}
+; Explorer restarted: the old taskbar windows are gone, so rebuild the overlays and re-apply auto-hide
+OnTaskbarCreated(*) {
+    SetTimer(TaskbarRecreated, -1500)
+}
+TaskbarRecreated() {
+    TaskbarDimming.DestroyAll()
+    TaskbarDimming.ApplyRuntime()
+    SyncWindowsTaskbarAutoHide(PresetTaskbarTarget())
 }

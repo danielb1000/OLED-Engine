@@ -882,8 +882,15 @@ ApplyBackdropChoice(mode) {
 ; ==============================================================================
 
 ; ---- GDI+ helpers (anti-aliased toggle drawing) ------------------------------
-GdipStart() {
+GdipStart(shutdown := false) {
     static token := 0
+    if shutdown {
+        if token {
+            DllCall("gdiplus\GdiplusShutdown", "Ptr", token)
+            token := 0
+        }
+        return 0
+    }
     if !token {
         si := Buffer(A_PtrSize = 8 ? 24 : 16, 0)
         NumPut("UInt", 1, si, 0)
@@ -1207,7 +1214,7 @@ OnSliderCustomDraw(sldCtrl, lParam) {
 
     if (drawStage = 0x00000001) {
         ; [flicker-fix] draw channel + thumb together into one off-screen bitmap (was: background fill, then channel, then thumb, each visible)
-        hdc0 := NumGet(lParam + nmhdrSize + 8, 0, "Ptr")
+        hdc0 := NumGet(lParam + nmhdrSize + A_PtrSize, 0, "Ptr")
         cliRc0 := Buffer(16, 0)
         DllCall("GetClientRect", "Ptr", sldCtrl.Hwnd, "Ptr", cliRc0.Ptr)
         bp := ""
@@ -1243,13 +1250,13 @@ OnSliderCustomDraw(sldCtrl, lParam) {
         return 0x00000004
     }
     if (drawStage = 0x00010001) {
-        hdc      := NumGet(lParam + nmhdrSize + 8, 0, "Ptr")
-        rcPtr    := lParam + nmhdrSize + 8 + A_PtrSize
+        hdc      := NumGet(lParam + nmhdrSize + A_PtrSize, 0, "Ptr")
+        rcPtr    := lParam + nmhdrSize + A_PtrSize + A_PtrSize
         left     := NumGet(rcPtr, 0, "Int")
         top      := NumGet(rcPtr, 4, "Int")
         right    := NumGet(rcPtr, 8, "Int")
         bottom   := NumGet(rcPtr, 12, "Int")
-        itemSpec := NumGet(lParam + nmhdrSize + 8 + A_PtrSize + 16, 0, "UPtr")
+        itemSpec := NumGet(lParam + nmhdrSize + A_PtrSize + A_PtrSize + 16, 0, "UPtr")
 
         isEnabled := DllCall("IsWindowEnabled", "Ptr", sldCtrl.Hwnd, "Int")
         accentCol := isEnabled ? GetWindowsAccentColorBGR() : (UI_Dark_Mode ? 0x52525B : 0xB4B8C0)
@@ -1472,13 +1479,15 @@ OnLvCustomDraw(lvCtrl, lParam) {
         return 0x00000020
     }
     if (drawStage = 0x00010001) {
-        rowIdx := NumGet(lParam + nmhdrSize + 8 + A_PtrSize, 0, "UPtr") + 1
+        itemSpecOff := (A_PtrSize = 8) ? 56 : 36
+        clrTextOff := (A_PtrSize = 8) ? 80 : 48
+        rowIdx := NumGet(lParam + itemSpecOff, 0, "UPtr") + 1
         if (rowIdx >= 1 && rowIdx <= trayDraftRef.Length) {
             isEnabled := trayDraftRef[rowIdx].enabled
             if !isEnabled {
-                NumPut("UInt", UI_Dark_Mode ? 0x7A7A80 : 0x8C8C94, lParam + nmhdrSize + 8 + (A_PtrSize * 3), 0)
+                NumPut("UInt", RgbToBgr(UI_Dark_Mode ? 0x7A7A80 : 0x8C8C94), lParam + clrTextOff, 0)
             } else {
-                NumPut("UInt", UI_Dark_Mode ? 0xFFFFFF : 0x000000, lParam + nmhdrSize + 8 + (A_PtrSize * 3), 0)
+                NumPut("UInt", UI_Dark_Mode ? 0xFFFFFF : 0x000000, lParam + clrTextOff, 0)
             }
         }
         return 0x00000002
@@ -1542,7 +1551,7 @@ OnCtlColor(wParam, lParam, msg, hwnd) {
         surfRgb := (ThemeSurfaceRgb = 0x000000) ? 0x121212 : ThemeSurfaceRgb
         DllCall("SetBkColor", "Ptr", hdc, "UInt", RgbToBgr(surfRgb))
         DllCall("SetBkMode", "Ptr", hdc, "Int", 2)
-        return (ThemeSurfaceRgb = 0x000000) ? DllCall("GetStockObject", "Int", 4, "Ptr") : themeSurfaceBrush    ; DKGRAY_BRUSH fallback prevents DWM alpha=0 punch-through on pure black
+        return (ThemeSurfaceRgb = 0x000000) ? DllCall("GetStockObject", "Int", 3, "Ptr") : themeSurfaceBrush    ; DKGRAY_BRUSH fallback prevents DWM alpha=0 punch-through on pure black
     }
     DllCall("SetBkColor", "Ptr", hdc, "UInt", RgbToBgr(PaintBgRgb()))
     DllCall("SetBkMode", "Ptr", hdc, "Int", 1)
@@ -1942,19 +1951,22 @@ ShowWithFade(guiObj, opts := "", ms := 160) {
         DebugLogEvent("Settings build F: repaint done", "DEBUG")
         return
     }
-    WinSetTransparent(0, hwnd)
+    try WinSetTransparent(0, hwnd)
     guiObj.Show(opts)
     DllCall("RedrawWindow", "Ptr", hwnd, "Ptr", 0, "Ptr", 0, "UInt", 0x0485)
     start := A_TickCount
     Loop {
         p := Min(1.0, (A_TickCount - start) / ms)
-        WinSetTransparent(Round(255 * p * p * (3 - 2 * p)), hwnd)
+        try WinSetTransparent(Round(255 * p * p * (3 - 2 * p)), hwnd)
         if (p >= 1.0) {
             break
         }
         Sleep(8)
     }
-    WinSetTransparent("Off", hwnd)
+    if !WinExist(hwnd) {
+        return
+    }
+    try WinSetTransparent("Off", hwnd)
     ForceFullRepaint(hwnd)
     SetTimer(() => (WinExist(hwnd) ? ForceFullRepaint(hwnd, false) : 0), -120)
 }
@@ -1977,7 +1989,7 @@ ForceFullRepaint(hwnd, erase := true) {
         DllCall("RedrawWindow", "Ptr", hwnd, "Ptr", 0, "Ptr", 0, "UInt", doErase ? 0x0485 : 0x0081)
         DebugLogEvent("ForceFullRepaint 3/3: child loop", "DEBUG")
         _seenChildren := Map()
-        child := DllCall("GetWindow", "Ptr", hwnd, "UInt", 1, "Ptr")        ; GW_HWNDLAST
+        child := DllCall("GetWindow", "Ptr", hwnd, "UInt", 5, "Ptr")        ; GW_CHILD
         while child {
             if _seenChildren.Has(child) {
                 DebugLogEvent(Format("ForceFullRepaint loop broken on child 0x{:X}", child), "DEBUG")
@@ -1985,7 +1997,7 @@ ForceFullRepaint(hwnd, erase := true) {
             }
             _seenChildren[child] := true
             DllCall("InvalidateRect", "Ptr", child, "Ptr", 0, "Int", doErase ? 1 : 0)
-            child := DllCall("GetWindow", "Ptr", child, "UInt", 3, "Ptr")   ; GW_HWNDPREV
+            child := DllCall("GetWindow", "Ptr", child, "UInt", 2, "Ptr")   ; GW_HWNDNEXT
         }
     } finally {
         inRepaint.Delete(hwnd)
@@ -2223,4 +2235,4 @@ SetControlsEnabled(ctrlList, enabled) {
             }
         }
     }
-}
+}

@@ -75,7 +75,7 @@ HideTooltipWindows() {
 
 UpdateCursorVisibility() {
     global isManualBlackoutOn, isManualPrimaryDimOn, isAutoPrimaryDimmed, isTestingPrimaryDim, isCursorIdleHidden, areCursorsHidden, lastDisplayChangeTick
-    global isManualExtraDimOn, isAutoExtraDimmed, manualExtraMonSet, extraMonDimmedSet, eyedropperCursorActive
+    global isManualExtraDimOn, isAutoExtraDimmed, manualExtraMonSet, extraMonDimmedSet, eyedropperCursorActive, isPeekActive
     static busy := false
     static rcL := 0, rcT := 0, rcR := 0, rcB := 0, priIdx := 1, rcTick := 0, rcStamp := -1
     static arrowApplied := false, arrowMarkH := 0, tipTick := 0
@@ -84,11 +84,12 @@ UpdateCursorVisibility() {
     }
     busy := true
     try {
-        shouldHide := isCursorIdleHidden
+        peekOn := IsSet(isPeekActive) && isPeekActive
+        shouldHide := isCursorIdleHidden && !peekOn
         arrowOnly := false
         primaryDimActive := isManualBlackoutOn || isManualPrimaryDimOn || isAutoPrimaryDimmed || isTestingPrimaryDim
         extraDimActive := isManualExtraDimOn || isAutoExtraDimmed || manualExtraMonSet.Count > 0
-        if (primaryDimActive || extraDimActive) {
+        if ((primaryDimActive || extraDimActive) && !peekOn) {
             now := A_TickCount
             ; Monitor 1 geometry is cached (refreshed every 2 s and after any display change)
             if (rcStamp != lastDisplayChangeTick || (now - rcTick) > 2000) {
@@ -115,7 +116,7 @@ UpdateCursorVisibility() {
                     }
                 } else if extraDimActive {
                     mon := GetExtraMonitorAtPoint(x, y)
-                                       if (mon >= 2 && (isManualExtraDimOn || manualExtraMonSet.Has(mon) || (isAutoExtraDimmed && extraMonDimmedSet.Has(mon)))
+                                       if (mon > 0 && mon != priIdx && (isManualExtraDimOn || manualExtraMonSet.Has(mon) || (isAutoExtraDimmed && extraMonDimmedSet.Has(mon)))
                         && (!gameRun || isManualExtraDimOn || manualExtraMonSet.Has(mon) || IsCompGameOnMonitor(mon))) {
                         onDimmed := true
                         clickMode := (GetWakeMode(mon) = 2)
@@ -183,7 +184,9 @@ UpdateCursorVisibility() {
     } finally {
         busy := false
     }
-}BlankCursorIds() {
+}
+
+BlankCursorIds() {
     static ids := [32512, 32513, 32514, 32515, 32516, 32642, 32643, 32644, 32645, 32646, 32648, 32649, 32650, 32651, 32652, 32653]
     return ids
 }
@@ -191,46 +194,32 @@ UpdateCursorVisibility() {
 ; Separate hidden process that restores the cursors the moment this app exits for ANY reason (crash, Task Manager kill)
 ; Separate hidden process that, when this app exits for ANY reason (crash, Task Manager kill), restores the cursors and the desktop icons
 StartCursorWatchdog() {
+    global CursorWatchdogPid
     static started := false
-    if started
+    if started && CursorWatchdogPid && ProcessExist(CursorWatchdogPid)
         return
     started := true
-    code := "
-    (
-param([int]$p)
-Wait-Process -Id $p -ErrorAction SilentlyContinue
-Add-Type -Namespace W -Name U -MemberDefinition '
-[DllImport("user32.dll")] public static extern bool SystemParametersInfo(uint a, uint b, IntPtr c, uint d);
-[DllImport("user32.dll")] public static extern IntPtr FindWindow(string c, string t);
-[DllImport("user32.dll")] public static extern IntPtr FindWindowEx(IntPtr p, IntPtr a, string c, string t);
-[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int n);
-[DllImport("user32.dll")] public static extern bool SetLayeredWindowAttributes(IntPtr h, uint k, byte a, uint f);
-'
-[W.U]::SystemParametersInfo(0x57, 0, [IntPtr]::Zero, 0) | Out-Null
-$z = [IntPtr]::Zero
-$dv = [W.U]::FindWindowEx([W.U]::FindWindow('Progman', $null), $z, 'SHELLDLL_DefView', $null)
-$w = $z
-while ($dv -eq $z) {
-  $w = [W.U]::FindWindowEx($z, $w, 'WorkerW', $null)
-  if ($w -eq $z) { break }
-  $dv = [W.U]::FindWindowEx($w, $z, 'SHELLDLL_DefView', $null)
-}
-if ($dv -ne $z) {
-  $lv = [W.U]::FindWindowEx($dv, $z, 'SysListView32', $null)
-  if ($lv -ne $z) {
-    [W.U]::SetLayeredWindowAttributes($lv, 0, 255, 3) | Out-Null
-    [W.U]::ShowWindow($lv, 8) | Out-Null
-  }
-}
-    )"
-    ps1 := A_Temp "\OLEDEngine_Restore.ps1"
-    try {
-        f := FileOpen(ps1, "w", "UTF-8")
-        f.Write(code)
-        f.Close()
+    myPid := DllCall("GetCurrentProcessId")
+    if A_IsCompiled {
+        cmd := '"' A_ScriptFullPath '" --cursor-watchdog ' myPid
+    } else {
+        cmd := '"' A_AhkPath '" "' A_ScriptFullPath '" --cursor-watchdog ' myPid
     }
-    Run('powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "' ps1 '" ' DllCall("GetCurrentProcessId"), , "Hide")
+    try {
+        Run(cmd, A_ScriptDir, "Hide", &pid)
+        CursorWatchdogPid := pid
+    }
 }
+
+; Called on a normal exit, after the app has restored the cursors and icons itself.
+StopCursorWatchdog() {
+    global CursorWatchdogPid
+    if (IsSet(CursorWatchdogPid) && CursorWatchdogPid) {
+        try ProcessClose(CursorWatchdogPid)
+        CursorWatchdogPid := 0
+    }
+}
+
 HideSystemCursors(force := false) {
     global areCursorsHidden, blankCursorHandles
     prevCrit := Critical("On")    ; [hide-fix-5] the guard timer must not interrupt a half-finished hide
@@ -284,7 +273,13 @@ IsSystemCursorBlank(id) {
             if (half > 0) {
                 buf := Buffer(total, 0)
                 if (DllCall("GetBitmapBits", "Ptr", hMask, "Int", total, "Ptr", buf.Ptr, "Int") > 0) {
-                    blank := (NumGet(buf, 0, "UChar") = 0xFF && NumGet(buf, half, "UChar") = 0x00)
+                    blank := true
+                    Loop half {    ; every AND byte must be 0xFF and every XOR byte 0x00
+                        if (NumGet(buf, A_Index - 1, "UChar") != 0xFF || NumGet(buf, half + A_Index - 1, "UChar") != 0x00) {
+                            blank := false
+                            break
+                        }
+                    }
                 }
             }
         }
@@ -302,6 +297,15 @@ IsSystemCursorBlank(id) {
 ; While the cursor should be hidden this checks (cheaply) that the blank ones are still in place and re-applies them ONLY if they are not,
 ; so there is no constant re-applying that could itself flicker.
 CursorHideGuard() {
+    prevCrit := Critical("On")
+    try {
+        CursorHideGuardCore()
+    } finally {
+        Critical(prevCrit)
+    }
+}
+
+CursorHideGuardCore() {
     if IsScriptWindowDrag() {    ; [smooth-2]
         return
     }
@@ -309,7 +313,6 @@ CursorHideGuard() {
     global isCursorIdleHidden, isManualBlackoutOn, isManualPrimaryDimOn, isAutoPrimaryDimmed, isTestingPrimaryDim
     global isManualExtraDimOn, isAutoExtraDimmed, manualExtraMonSet
     static recent := []
-    Critical
     if !areCursorsHidden {
         SetTimer(CursorHideGuard, 0)
         recent := []

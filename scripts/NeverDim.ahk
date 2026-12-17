@@ -22,8 +22,8 @@ class NeverDim {
             }
             exe := part
             mask := this.ALL
-            p := InStr(part, ":")
-            if p {
+            p := InStr(part, ":", , -1)
+            if (p && RegExMatch(SubStr(part, p + 1), "i)^\s*[FMWBN]*\s*$")) {    ; a drive letter's colon is not a condition suffix
                 exe := Trim(SubStr(part, 1, p - 1))
                 letters := StrUpper(Trim(SubStr(part, p + 1)))
                 if (letters != "") {
@@ -36,6 +36,7 @@ class NeverDim {
                     }
                 }
             }
+            exe := RegExReplace(Trim(exe, ' "'), "^.*\\")    ; a pasted full path is matched by its file name
             if (exe = "") {
                 continue
             }
@@ -109,6 +110,7 @@ class NeverDim {
             return (this.PdhState = 1)
         }
         this.PdhState := -1
+        DllCall("kernel32\LoadLibraryW", "WStr", "pdh.dll", "Ptr")    ; keep loaded: query handles live across calls
         q := 0
         if (DllCall("pdh\PdhOpenQueryW", "Ptr", 0, "UPtr", 0, "Ptr*", &q, "UInt") != 0) {
             return false
@@ -123,6 +125,16 @@ class NeverDim {
         this.PdhCounter := c
         this.PdhState := 1
         return true
+    }
+
+    ; Closes the PDH query on exit / reload (the DLL itself stays pinned for the life of the process)
+    static PdhShutdown() {
+        if (this.PdhQuery) {
+            try DllCall("pdh\PdhCloseQuery", "Ptr", this.PdhQuery, "UInt")
+        }
+        this.PdhQuery := 0
+        this.PdhCounter := 0
+        this.PdhState := 0
     }
 
     static SampleGpu(now) {
@@ -143,9 +155,12 @@ class NeverDim {
             return
         }
         own := DllCall("GetCurrentProcessId", "UInt")
+        ; PDH_FMT_COUNTERVALUE_ITEM_W = name pointer + { DWORD CStatus; (padding); double value }, so the layout depends on pointer size
+        itemSize := (A_PtrSize = 8) ? 24 : 16
+        valOff   := (A_PtrSize = 8) ? 16 : 8
         Loop count {
-            off := (A_Index - 1) * 24
-            if (NumGet(buf, off + 16, "Double") <= 0) {
+            off := (A_Index - 1) * itemSize
+            if (NumGet(buf, off + A_PtrSize, "UInt") > 1 || NumGet(buf, off + valOff, "Double") <= 0) {    ; CStatus 0 / 1 = valid data
                 continue
             }
             name := StrGet(NumGet(buf, off, "Ptr"), "UTF-16")
@@ -861,4 +876,4 @@ class NeverDim {
             try WinActivate("ahk_id " SettingsGui.Hwnd)
         }
     }
-}
+}

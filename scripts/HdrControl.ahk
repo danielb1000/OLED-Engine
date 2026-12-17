@@ -57,7 +57,7 @@ GetMonitorHdrInfo(monIdx) {
             flags2       := NumGet(colorBuf2, 20, "UInt")
             activeMode   := NumGet(colorBuf2, 32, "UInt") ; 0=SDR, 1=WCG, 2=HDR
             hdrSupported := (flags2 & 0x10) != 0
-            hdrEnabled   := hdrSupported && (((flags2 & 0x20) != 0) || activeMode = 2)
+            hdrEnabled   := hdrSupported && (activeMode = 2)    ; [fix] 0x20 is only a policy-capability bit (true on WCG / ACM too), so it is no longer used
             return { supported: hdrSupported, enabled: hdrEnabled }
         }
     }
@@ -78,7 +78,7 @@ GetMonitorHdrInfo(monIdx) {
         bpc           := NumGet(colorBuf, 28, "UInt")
         advSupported  := (flags & 0x1) != 0
         advEnabled    := (flags & 0x2) != 0
-        forceDisabled := (flags & 0x4) != 0
+        forceDisabled := (flags & 0x8) != 0
 
         DllCall("RtlZeroMemory", "Ptr", sdrWhiteBuf.Ptr, "UPtr", 24)
         NumPut("UInt", 11, sdrWhiteBuf, 0)
@@ -89,8 +89,8 @@ GetMonitorHdrInfo(monIdx) {
         hasSdrWhiteLevel := (DllCall("user32\DisplayConfigGetDeviceInfo", "Ptr", sdrWhiteBuf.Ptr, "Int") = 0)
             && (NumGet(sdrWhiteBuf, 20, "UInt") >= 1000)
 
-        supported := advSupported && !forceDisabled && (bpc >= 10 || encoding = 3) && hasSdrWhiteLevel
-        enabled   := supported && (advEnabled || encoding = 3)
+        supported := advSupported && !forceDisabled && (bpc >= 10) && hasSdrWhiteLevel    ; [fix] encoding = 3 (YCbCr 4:2:0) is not a sign of HDR
+        enabled   := supported && advEnabled
         return { supported: supported, enabled: enabled }
     }
     return { supported: false, enabled: false }
@@ -136,9 +136,11 @@ SetMonitorHdrState(monIdx, enableHdr) {
         }
     }
 
-    if (!applied && monIdx = priIdx) {
+    if (!applied && monIdx = priIdx && curInfo.enabled != targetHdr) {
         Send("{LWin down}{LAlt down}b{LAlt up}{LWin up}")
         Sleep(450)
+    } else if applied {
+        Sleep(300)    ; give the driver time before reading the state back
     }
 
     InvalidateDisplayTopoCache()

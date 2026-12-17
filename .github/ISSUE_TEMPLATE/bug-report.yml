@@ -2,6 +2,11 @@ name: Bug Report
 description: Report a bug with OLED Engine and include system/diagnostic info.
 labels: ["bug"]
 body:
+  - type: markdown
+    attributes:
+      value: |
+        **Privacy:** this report is public. Logs and diagnostics can show the names of apps you run, so read them through and remove anything personal before posting.
+
   - type: input
     id: app-version
     attributes:

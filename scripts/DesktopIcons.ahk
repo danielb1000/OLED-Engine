@@ -148,7 +148,7 @@ IsPointInDesktopShell(curX, curY) {
         }
         cls := ""
         try cls := WinGetClass("ahk_id " h)
-        if (cls = "Progman" || cls = "WorkerW" || cls = "SHELLDLL_DefView" || cls = "SysListView32") {
+        if (cls = "Progman" || cls = "WorkerW" || cls = "SHELLDLL_DefView") {
             return true
         }
     }
@@ -156,8 +156,6 @@ IsPointInDesktopShell(curX, curY) {
 }
 
 ; Kept as a no-op stub in case any timer still references it; plain SW_SHOWNA/SW_HIDE handles empty-space clicks natively.
-DesktopClickDeselectWatch() {
-}
 
 RestoreDesktopIconsImmediate() {
     global areDesktopIconsHidden, targetIconAlpha, currentIconAlpha, lastDesktopIconActiveTick
@@ -442,4 +440,4 @@ ToggleDesktopIconsAndCursorNow(*) {
         CloseSettingsGui()
         OpenSettingsGui(savedTab)
     }
-}
+}

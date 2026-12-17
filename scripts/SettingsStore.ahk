@@ -37,7 +37,7 @@ InitAppDirectoriesAndAssets() {
         newIni := ConfigDir "\" iniName
         if FileExist(oldIni) {
             try FileMove(oldIni, newIni, FileExist(newIni) ? 0 : 1)
-            if FileExist(oldIni) {
+            if (FileExist(oldIni) && FileExist(newIni)) {
                 try FileDelete(oldIni)
             }
         }
@@ -59,11 +59,40 @@ InitAppDirectoriesAndAssets() {
         }
     }
 
+    ; IniWrite creates ANSI files, which turns non-English text into ???. Keep our ini files UTF-16.
+    ; (presets ini is UTF-8 and handled by Presets.ahk; settings.ini is only created by SaveSettingsToIni)
+    EnsureUnicodeIni(ConfigDir "\settings.ini", false)
+    for name in ["OLED Engine.oledcare.ini", "AutomationConfig.ini", "panel_zones.ini", "zone_dimming.ini", "usage_history.ini"]
+        EnsureUnicodeIni(ConfigDir "\" name)
+
     ; To bundle your own .ico or .wav files inside the compiled .exe, uncomment the lines below,
     ; create an assets\ folder first, and match your exact filenames (Source MUST be a literal string):
     ; DirCreate(A_ScriptDir "\assets")
     ; FileInstall("Assets\tray.ico", A_ScriptDir "\assets\tray.ico", 0)
 }
+; Converts an existing ANSI ini to UTF-16 (or creates an empty UTF-16 one). A failure leaves the file as it was.
+EnsureUnicodeIni(path, create := true) {
+    try {
+        text := ""
+        if FileExist(path) {
+            f := FileOpen(path, "r")
+            f.Pos := 0
+            isUtf16 := (f.Length >= 2 && f.ReadUShort() = 0xFEFF)
+            f.Close()
+            if isUtf16
+                return
+            text := FileRead(path, "CP0")    ; a UTF-8 BOM, if any, is still honoured
+        } else if !create {
+            return
+        }
+        tmp := path ".tmp"
+        f := FileOpen(tmp, "w", "UTF-16")
+        f.Write(text)
+        f.Close()
+        FileMove(tmp, path, 1)
+    }
+}
+
 ; Wake mode per monitor index: 1 = mouse move, 2 = click (left/right), 3 = both (default)
 ; Wake mode per monitor index: 1 = mouse move, 2 = click (left/right), 3 = both (default)
 WakeModeStore() {
@@ -95,17 +124,17 @@ SetWakeAllMonitors(on) {
     WakeAllStore()[1] := !!on
 }
 LoadWakeModes() {
-    global IniPath
+    global IniPath, MAX_MONITORS
     SetWakeAllMonitors(IniRead(IniPath, "WakeMode", "AllMonitors", "0") = "1")
-    Loop 5 {
+    Loop MAX_MONITORS {
         v := IniRead(IniPath, "WakeMode", "Mon" A_Index, "3")
         SetWakeMode(A_Index, IsInteger(v) ? Integer(v) : 3)
     }
 }
 SaveWakeModes() {
-    global IniPath
+    global IniPath, MAX_MONITORS
     IniWrite(GetWakeAllMonitors() ? 1 : 0, IniPath, "WakeMode", "AllMonitors")
-    Loop 5 {
+    Loop MAX_MONITORS {
         IniWrite(GetWakeMode(A_Index), IniPath, "WakeMode", "Mon" A_Index)
     }
 }
@@ -352,7 +381,7 @@ IsAnyExtraMonAutoEnabled() {
 ReadIniInt(sec, key, def) {
     global IniPath
     val := IniRead(IniPath, sec, key, String(def))
-    return IsNumber(val) ? Integer(val) : def
+    return IsInteger(val) ? Integer(val) : (IsNumber(val) ? Integer(Float(val)) : def)
 }
 
 ReadIniBool(sec, key, def) {
@@ -398,7 +427,7 @@ LoadSettingsFromIni() {
     OLED_Refresh_Reminder_Enabled := ReadIniBool("General", "RefreshReminder", IsSet(OLED_Refresh_Reminder_Enabled) ? OLED_Refresh_Reminder_Enabled : true)
     Dim_Sound_Enabled             := ReadIniBool("General", "DimSound", IsSet(Dim_Sound_Enabled) ? Dim_Sound_Enabled : false)
     Wake_Sound_Enabled            := ReadIniBool("General", "WakeSound", IsSet(Wake_Sound_Enabled) ? Wake_Sound_Enabled : false)
-    Sound_Volume_Step             := ReadIniInt("General", "SoundVol", IsSet(Sound_Volume_Step) ? Sound_Volume_Step : 50)
+    Sound_Volume_Step             := Max(0, Min(3, ReadIniInt("General", "SoundVol", IsSet(Sound_Volume_Step) ? Sound_Volume_Step : 2)))
     Desktop_Hide_Enabled          := ReadIniBool("General", "DeskHide", IsSet(Desktop_Hide_Enabled) ? Desktop_Hide_Enabled : false)
     LoadCursorHideSetting()
     Desktop_Idle_Sec              := ReadIniInt("General", "DeskIdle", IsSet(Desktop_Idle_Sec) ? Desktop_Idle_Sec : 15)
@@ -419,6 +448,7 @@ SaveSettingsToIni() {
     global Start_With_Windows, Start_Minimized, Hide_Tray_Icon
 
     DirCreate(ConfigDir)
+    EnsureUnicodeIni(IniPath)    ; also covers a first run, before any IniWrite creates an ANSI file
 
     SaveWakeModes()
     SaveGentleDims()
@@ -445,7 +475,7 @@ SaveSettingsToIni() {
     IniWrite((IsSet(OLED_Refresh_Reminder_Enabled) && OLED_Refresh_Reminder_Enabled) ? 1 : 0, IniPath, "General", "RefreshReminder")
     IniWrite((IsSet(Dim_Sound_Enabled) && Dim_Sound_Enabled) ? 1 : 0,                         IniPath, "General", "DimSound")
     IniWrite((IsSet(Wake_Sound_Enabled) && Wake_Sound_Enabled) ? 1 : 0,                       IniPath, "General", "WakeSound")
-    IniWrite(IsSet(Sound_Volume_Step) ? Sound_Volume_Step : 50,                               IniPath, "General", "SoundVol")
+    IniWrite(IsSet(Sound_Volume_Step) ? Sound_Volume_Step : 2,                                IniPath, "General", "SoundVol")
     IniWrite((IsSet(Desktop_Hide_Enabled) && Desktop_Hide_Enabled) ? 1 : 0,                   IniPath, "General", "DeskHide")
     IniWrite((IsSet(Cursor_Hide_Enabled) && Cursor_Hide_Enabled) ? 1 : 0,                     IniPath, "General", "CursorHide")
     IniWrite(IsSet(Desktop_Idle_Sec) ? Desktop_Idle_Sec : 15,                                 IniPath, "General", "DeskIdle")
@@ -473,7 +503,8 @@ LoadAppSettingsFromIni(force := false) {
     global Dim_Sound_Name, Wake_Sound_Name, UI_Custom_Color, UI_Accent_Mode, UI_Accent_Color, UI_Backdrop
     global Comp_Games_List, Excluded_Processes_List, Media_Players_List, Browsers_List, Tray_Menu_Config, Default_Browser_Processes
     global Mon1_Hotkey, Mon2_Hotkey, Mon3_Hotkey, Mon4_Hotkey, Mon5_Hotkey
-    global Util_CursorRestore_Hotkey, Util_Diagnostics_Hotkey, Util_DevReload_Hotkey, Util_ToggleAll_Hotkey, Util_OpenSettings_Hotkey
+    global MAX_MONITORS
+    global Util_CursorRestore_Hotkey, Util_Diagnostics_Hotkey, Util_DevReload_Hotkey, Util_Peek_Hotkey, Util_ToggleAll_Hotkey, Util_OpenSettings_Hotkey
 
     if ((!A_IsCompiled && !force) || !FileExist(IniPath)) {
         return
@@ -496,7 +527,7 @@ LoadAppSettingsFromIni(force := false) {
     OLED_Refresh_Reminder_Days    := Max(0, Min(365, ReadIniInt("App", "RefreshDays", OLED_Refresh_Reminder_Days)))
     OLED_Refresh_Reminder_Hours   := Max(0, Min(23, ReadIniInt("App", "RefreshHours", OLED_Refresh_Reminder_Hours)))
     OLED_Refresh_Reminder_Minutes := Max(0, Min(59, ReadIniInt("App", "RefreshMins", OLED_Refresh_Reminder_Minutes)))
-    OLED_Refresh_Popup_Monitor    := Max(1, Min(5, ReadIniInt("App", "PopupMonitor", OLED_Refresh_Popup_Monitor)))
+    OLED_Refresh_Popup_Monitor    := Max(1, Min(MAX_MONITORS, ReadIniInt("App", "PopupMonitor", OLED_Refresh_Popup_Monitor)))
     OLED_Refresh_Alert_Style      := IniRead(IniPath, "App", "AlertStyle", OLED_Refresh_Alert_Style)
     OLED_Refresh_Popup_Sound      := IniRead(IniPath, "App", "PopupSound", OLED_Refresh_Popup_Sound)
 
@@ -513,7 +544,7 @@ LoadAppSettingsFromIni(force := false) {
     Browsers_List               := IniRead(IniPath, "App", "BrowsersList", Browsers_List)
     ; [more-browsers] One time: a browser list saved by an older version gets the built-in browsers it lacks (Yandex, Zen, ...).
     ; The version mark stops it from running again, so a browser you remove later stays removed.
-    if (Trim(Browsers_List) != "" && Integer(IniRead(IniPath, "App", "BrowsersListVer", "0")) < 2) {
+    if (Trim(Browsers_List) != "" && ReadIniInt("App", "BrowsersListVer", 0) < 2) {
         haveBr := Map()
         haveBr.CaseSense := "Off"
         for item in StrSplit(Browsers_List, ",") {
@@ -534,11 +565,15 @@ LoadAppSettingsFromIni(force := false) {
     Mon3_Hotkey                 := IniRead(IniPath, "App", "Mon3Hotkey", Mon3_Hotkey)
     Mon4_Hotkey                 := IniRead(IniPath, "App", "Mon4Hotkey", Mon4_Hotkey)
     Mon5_Hotkey                 := IniRead(IniPath, "App", "Mon5Hotkey", Mon5_Hotkey)
+    Loop 3 {
+        SetMonitorHotkeyVar(A_Index + 5, IniRead(IniPath, "App", "Mon" (A_Index + 5) "Hotkey", ""))
+    }
     Util_CursorRestore_Hotkey   := IniRead(IniPath, "App", "UtilCursorRestoreHotkey", Util_CursorRestore_Hotkey)
     Util_Diagnostics_Hotkey     := IniRead(IniPath, "App", "UtilDiagnosticsHotkey", Util_Diagnostics_Hotkey)
     Util_DevReload_Hotkey       := IniRead(IniPath, "App", "UtilDevReloadHotkey", Util_DevReload_Hotkey)
     Util_ToggleAll_Hotkey       := IniRead(IniPath, "App", "UtilToggleAllHotkey", Util_ToggleAll_Hotkey)
     Util_OpenSettings_Hotkey    := IniRead(IniPath, "App", "UtilOpenSettingsHotkey", Util_OpenSettings_Hotkey)
+    Util_Peek_Hotkey            := IniRead(IniPath, "App", "UtilPeekHotkey", Util_Peek_Hotkey)
 }
 
 SaveAppSettingsToIni() {
@@ -552,7 +587,7 @@ SaveAppSettingsToIni() {
     global Dim_Sound_Name, Wake_Sound_Name, UI_Custom_Color, UI_Accent_Mode, UI_Accent_Color, UI_Backdrop
     global Comp_Games_List, Excluded_Processes_List, Media_Players_List, Browsers_List, Tray_Menu_Config
     global Mon1_Hotkey, Mon2_Hotkey, Mon3_Hotkey, Mon4_Hotkey, Mon5_Hotkey
-    global Util_CursorRestore_Hotkey, Util_Diagnostics_Hotkey, Util_DevReload_Hotkey, Util_ToggleAll_Hotkey, Util_OpenSettings_Hotkey
+    global Util_CursorRestore_Hotkey, Util_Diagnostics_Hotkey, Util_DevReload_Hotkey, Util_Peek_Hotkey, Util_ToggleAll_Hotkey, Util_OpenSettings_Hotkey
 
     IniWrite(OLED_HDR_SDR_Mode_Enabled ? 1 : 0,  IniPath, "App", "HdrSdrMode")
     IniWrite(Comp_Game_Auto_SDR_Enabled ? 1 : 0, IniPath, "App", "CompAutoSdr")
@@ -593,11 +628,15 @@ SaveAppSettingsToIni() {
     IniWrite(Mon3_Hotkey, IniPath, "App", "Mon3Hotkey")
     IniWrite(Mon4_Hotkey, IniPath, "App", "Mon4Hotkey")
     IniWrite(Mon5_Hotkey, IniPath, "App", "Mon5Hotkey")
+    Loop 3 {
+        IniWrite(GetMonitorHotkeyVar(A_Index + 5), IniPath, "App", "Mon" (A_Index + 5) "Hotkey")
+    }
     IniWrite(Util_CursorRestore_Hotkey, IniPath, "App", "UtilCursorRestoreHotkey")
     IniWrite(Util_Diagnostics_Hotkey,   IniPath, "App", "UtilDiagnosticsHotkey")
     IniWrite(Util_DevReload_Hotkey,     IniPath, "App", "UtilDevReloadHotkey")
     IniWrite(Util_ToggleAll_Hotkey,     IniPath, "App", "UtilToggleAllHotkey")
     IniWrite(Util_OpenSettings_Hotkey,  IniPath, "App", "UtilOpenSettingsHotkey")
+    IniWrite(Util_Peek_Hotkey,          IniPath, "App", "UtilPeekHotkey")
 }
 
 SaveSettingsToScript() {
@@ -627,7 +666,7 @@ SaveSettingsToScript() {
     global Comp_Games_List, Excluded_Processes_List, Tray_Menu_Config
     global Media_Players_List, Browsers_List
     global Mon1_Hotkey, Mon2_Hotkey, Mon3_Hotkey, Mon4_Hotkey, Mon5_Hotkey
-    global Util_CursorRestore_Hotkey, Util_Diagnostics_Hotkey, Util_DevReload_Hotkey, Util_ToggleAll_Hotkey, Util_OpenSettings_Hotkey
+    global Util_CursorRestore_Hotkey, Util_Diagnostics_Hotkey, Util_DevReload_Hotkey, Util_Peek_Hotkey, Util_ToggleAll_Hotkey, Util_OpenSettings_Hotkey
 
     try {
         code := FileRead(A_ScriptFullPath, "UTF-8")
@@ -743,6 +782,7 @@ SaveSettingsToScript() {
         SetScriptVar(&code, "Util_DevReload_Hotkey",         Util_DevReload_Hotkey, true)
         SetScriptVar(&code, "Util_ToggleAll_Hotkey",         Util_ToggleAll_Hotkey, true)
         SetScriptVar(&code, "Util_OpenSettings_Hotkey",      Util_OpenSettings_Hotkey, true)
+        SetScriptVar(&code, "Util_Peek_Hotkey",              Util_Peek_Hotkey, true)
 
                 ; Safe save: write a temp copy, check it, then swap it in
         DebugLogEvent("Save 3/5: values replaced in memory", "DEBUG")
@@ -761,10 +801,26 @@ SaveSettingsToScript() {
     }
 }
 
+; Writes one value into the script text. Strings are fully escaped so a saved value can never end the quoted
+; string or add a new line of code. Backtick must be escaped first.
 SetScriptVar(&code, varName, val, isString := false) {
-    formatted := isString ? '"' StrReplace(val, '"', '`"') '"' : String(val)
-    safeVal   := StrReplace(formatted, "$", "$$")
-    code      := RegExReplace(code, "m)^(\s*" varName "\s*:=\s*)[^;\r\n]+(.*)$", "${1}" safeVal "        ${2}", , 1)
+    if isString {
+        esc := StrReplace(String(val), "``", "````")
+        esc := StrReplace(esc, '"', '``"')
+        esc := StrReplace(esc, "`r", "``r")
+        esc := StrReplace(esc, "`n", "``n")
+        esc := StrReplace(esc, ";", "``;")
+        formatted := '"' esc '"'
+    } else {
+        formatted := RegExReplace(String(val), "[\r\n;]")
+    }
+    ; group 2 = the old value (a whole quoted string, or unquoted text), group 3 = the trailing comment
+    pattern := 'm`a)^([ \t]*' varName '[ \t]*:=[ \t]*)("(?:``.|""|[^"``\r\n])*"|[^;\r\n]*?)([ \t]+;[^\r\n]*)?$'
+    if !RegExMatch(code, pattern, &m) {
+        return
+    }
+    newLine := m[1] formatted (m[3] != "" ? "        " LTrim(m[3]) : "")
+    code := SubStr(code, 1, m.Pos - 1) newLine SubStr(code, m.Pos + m.Len)
 }
 
 ParseCompGamesList() {
@@ -881,6 +937,9 @@ ParseTrayMenuConfig() {
     for d in defaults {
         byId[d.id] := d
     }
+    for extraId in ["edit", "reload"] {
+        byId[extraId] := { id: extraId, enabled: true }
+    }
 
     parsed := []
     seen := Map()
@@ -905,4 +964,4 @@ ParseTrayMenuConfig() {
         }
     }
     TrayMenuItems := parsed
-}
+}

@@ -142,9 +142,6 @@ IsBrowserMediaOwner(snap, isFs) {
     return GetBrowserOwnerInfo(snap.exe).owners.Has(snap.hwnd)
 }
 
-BrowserHiddenOwnerActive(exe) {
-    return GetBrowserOwnerInfo(exe).hidden
-}
 
 GetBrowserOwnerInfo(exe) {
     static cache := Map(), lastOwner := Map()
@@ -268,25 +265,6 @@ ClassifyBrowserContext(snap, monIdx, isFs, isMax) {
     return ""
 }
 
-IsVideoPlayerProcessRunning() {
-    global Media_Player_Processes
-    static lastTick := 0, lastResult := false
-    if (A_TickCount - lastTick < 1500) {
-        return lastResult
-    }
-    lastTick := A_TickCount
-    lastResult := false
-    for proc in Media_Player_Processes {
-        if (StrLower(proc) = "applicationframehost.exe") {
-            continue
-        }
-        if ProcessExist(proc) {
-            lastResult := true
-            break
-        }
-    }
-    return lastResult
-}
 
 ClassifyWindowContext(snap, monIdx) {
     global Comp_Game_Processes, Media_Player_Processes, Browser_Processes, Never_Dim_On_Share
@@ -359,6 +337,13 @@ ClassifyWindowContext(snap, monIdx) {
 
     if (isFs && !isBrowser) {
         return "normal_game"
+    }
+    ; exclusive-fullscreen Direct3D games do not always report a monitor-sized window
+    if (isFg && !isBrowser) {
+        quns := 0
+        if (DllCall("shell32\SHQueryUserNotificationState", "Int*", &quns, "Int") = 0 && quns = 3) {
+            return "normal_game"
+        }
     }
     return "desktop"
 }
@@ -648,6 +633,8 @@ class MediaSessionMonitor {
                 this.Snapshot := Map()
                 this.NextCheck := A_TickCount + 10000
                 this.Manager := 0
+                this.Operation := 0
+                this.AsyncInfo := 0
             } finally {
                 this.Busy := false
             }
@@ -725,6 +712,9 @@ class MediaSessionMonitor {
             DllCall("combase\RoGetActivationFactory", "Ptr", hClass, "Ptr", factoryId, "Ptr*", &pFactory := 0, "HRESULT")
             factory := ComValue(13, pFactory, 1)
             ComCall(6, factory, "Ptr*", &pOperation := 0)
+            if !pOperation {
+                throw Error("No media session request")
+            }
             this.Operation := ComValue(13, pOperation, 1)
             this.RequestStarted := now
             this.CancelRequested := false
@@ -732,7 +722,9 @@ class MediaSessionMonitor {
                 ComCall(0, this.Operation, "Ptr", asyncInfoId, "Ptr*", &pAsyncInfo := 0)
                 this.AsyncInfo := ComValue(13, pAsyncInfo, 1)
             } catch {
-                this.NextCheck := 0x7FFFFFFFFFFFFFFF
+                this.Operation := 0
+                this.AsyncInfo := 0
+                this.NextCheck := now + 60000    ; try again later instead of giving up for good
             }
         } finally {
             DllCall("combase\WindowsDeleteString", "Ptr", hClass)
@@ -899,7 +891,7 @@ HasActiveAudioSessionOnDevice(device, targetPid, targetExeLow) {
             }
             peak := 0.0
             ComCall(3, meter, "Float*", &peak)
-            if (peak > 0.002) {
+            if (peak > 0.0001) {
                 return true
             }
         }
@@ -1026,7 +1018,7 @@ MpcDebugLog(hwnd, title, st, gsmtc, audioOn, held, paused) {
     }
     lastSig := sig
     lastTick := A_TickCount
-    try DebugLogEvent("MPC signals: result=" (paused ? "PAUSED" : "PLAYING") " | statusLabel=" (st = "" ? "none" : st) " | mediaSession=" gsmtc " (4=playing 5=paused 3=stopped 0=unknown) | audibleAudio=" (audioOn ? "yes" : "no") " | 4sHold=" (held ? "yes" : "no") " | displayRequested=" (IsDisplayRequestedByApp() ? "yes" : "no") " | title=" SubStr(title, 1, 40) " | labels: " labels)
+    try DebugLogEvent("MPC signals: result=" (paused ? "PAUSED" : "PLAYING") " | statusLabel=" (st = "" ? "none" : st) " | mediaSession=" gsmtc " (4=playing 5=paused 3=stopped 0=unknown) | audibleAudio=" (audioOn ? "yes" : "no") " | 4sHold=" (held ? "yes" : "no") " | displayRequested=" (IsDisplayRequestedByApp() ? "yes" : "no"))
 }
 
 GetWindowMonitorIndex(hwnd) {
@@ -1066,14 +1058,15 @@ GetWindowMonitorIndex(hwnd) {
 }
 
 IsKnownVideoTabTitle(title) {
-    static sites := "YouTube|Twitch|Netflix|Prime Video|Disney\+|Crunchyroll|Plex|Jellyfin|Emby|Vimeo|Kick|Bilibili|Dailymotion|Hulu|Max"
+    static sites := "YouTube|Twitch|Netflix|Prime Video|Disney\+|Crunchyroll|Plex|Jellyfin|Emby|Vimeo|Bilibili|Dailymotion|Hulu"
     static pat := "i)(?<![a-z0-9])(" sites ")(?![a-z0-9])"
     static onlySite := "i)^\s*(" sites ")\s*$"
     static browserTail := "i)\s+[-\x{2013}\x{2014}]\s+(Brave|Google Chrome|Chromium|Microsoft Edge|Mozilla Firefox|Firefox|Opera GX|Opera|Vivaldi|Arc|Zen)\s*$"
-    if !RegExMatch(title, pat) {
+    t := RegExReplace(title, browserTail)
+    ; "Max" and "Kick" are ordinary words: only accept them as the site suffix of a title
+    if (!RegExMatch(t, pat) && !RegExMatch(t, "i)(?:\s[-|\x{2022}\x{00B7}\x{2013}\x{2014}]|\son)\s+(Max|Kick)\s*$")) {
         return false
     }
-    t := RegExReplace(title, browserTail)
     t := RegExReplace(t, "^\(\d+\)\s*")
     if RegExMatch(t, onlySite) {
         return false
@@ -1338,4 +1331,4 @@ IsCompGameOnMonitor(mon) {
         return (info.ctx = "comp_game" && info.carried = 0)
     }
     return false
-}
+}

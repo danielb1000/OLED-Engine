@@ -283,7 +283,7 @@ BuildExtraMonitorTab(g, tabs, tabIdx, mIdx, darkMode) {
     SyncHdrSwitchMaster(swMon)
 
     return {
-        chkAuto: chkAuto, ddlWake: ddlWake, chkHdrSdr: chkHdrSdr, chkCompSdr: chkCompSdr,
+        chkAuto: chkAuto, ddlWake: ddlWake, hdrSupported: mHdr.supported, chkHdrSdr: chkHdrSdr, chkCompSdr: chkCompSdr,
         edtSdrDesk: edtSdrDesk, edtSdrNorm: edtSdrNorm, edtSdrComp: edtSdrComp, edtSdrPause: edtSdrPause,
         edtHdrDesk: edtHdrDesk, edtHdrNorm: edtHdrNorm, edtHdrComp: edtHdrComp, edtHdrPause: edtHdrPause,
         sldDark: sldDark, sldHdrDark: sldHdrDark, sldFade: sldFade, chkGentle: chkGentle, chkWakeAll: chkWakeAll
@@ -296,14 +296,6 @@ ForEachSetVisible(ctrlList, vis) {
     }
 }
 
-RefreshExtraHdrSwitchVisuals(swList, isMasterEnabled) {
-    for swCtrl in swList {
-        entry := EnsureHdrSwitchEntry(swCtrl)
-        if IsObject(entry) {
-            UpdateSdrHdrSwitchVisual(swCtrl, entry.supported, entry.enabled, isMasterEnabled)
-        }
-    }
-}
 
 MakeExtraMonitorHdrClickCallback(monIdx, swCtrl, statusCtrl) {
     return (*) => ToggleMonitorHdrFromSwitch(monIdx, swCtrl, statusCtrl)
